@@ -35,7 +35,8 @@ mkdir -p "$HOME/.skiff"; echo "$*" >> "$HOME/.skiff/scancel-args"
 if [ -s "$HOME/.skiff/bubble-pid" ]; then kill -TERM "$(cat "$HOME/.skiff/bubble-pid")" 2>/dev/null || true; fi
 exit 0
 EOF
-# apptainer converts the image archive to the SIF (the bubbles are stand-ins and run nothing).
+# apptainer says when it is asked to convert an image archive to its SIF, which a job's start never
+# does (the bubbles are stand-ins and run nothing).
 cat > "$test_dir/bin/apptainer" <<'EOF'
 #!/usr/bin/env bash
 case "$1" in build) echo "$*" >> "$HOME/.skiff/conversions"; : > "$3" ;; esac
@@ -56,9 +57,13 @@ case "$*" in
         echo "ip=127.0.0.1 dev=enp130s0 mtu=9000 speed=56000"
         ;;
     *'skiff.sh check'*)
-        # What a node needs (host programs, a scratch directory) is checked on the node.
-        [ "${TEST_NODE_CHECK:-ok}" = ok ] || { echo "controller: required program(s) not found in PATH: socat" >&2; exit 1; }
-        exit 0
+        # What a node needs (host programs, a scratch directory) is checked on the node; with
+        # TEST_NODE_CHECK=image, the check of the Skiff image on the shared home runs for real.
+        case "${TEST_NODE_CHECK:-ok}" in
+            ok) exit 0 ;;
+            image) exec bash -c 'source "$1"; skiff_check_images' _ "${@: -3:1}" ;;
+            *) echo "controller: required program(s) not found in PATH: socat" >&2; exit 1 ;;
+        esac
         ;;
     *'skiff.sh bubble'*)
         # The bubble of a node is the stand-in below, not the real script (which
@@ -82,6 +87,8 @@ cat > "$test_dir/bin/setsid" <<'EOF'
 mkdir -p "$HOME/.skiff"; echo "$*" >> "$HOME/.skiff/setsid-args"
 exec "$@"
 EOF
+# curl: the registries answer (with the 401 of a client without credentials), for the image's check.
+printf '#!/bin/sh\nprintf 401\n' > "$test_dir/bin/curl"
 # The stand-in bubble makes the controller's credentials in the job's own folder (what the bubble
 # sees as /var/lib/skiff), and says in stale-seen what of an earlier cluster it found there.
 cat > "$test_dir/fake-bubble" <<'EOF'
@@ -114,6 +121,19 @@ cp "$script_dir/../scripts/skiff.sh" "$test_dir/repo/scripts/"
 echo "9.9.9-test" > "$test_dir/repo/VERSION"
 # the images' name of this host's architecture, and of the other one Skiff runs on
 case "$(uname -m)" in x86_64) arch=amd64 other=arm64 ;; *) arch=arm64 other=amd64 ;; esac
+# release_images HOME ARCH...: the release's image for each architecture in the home, as `skiff.sh
+# download` leaves it: the archive, and the SIF made from it, which is not older (a job's start
+# converts nothing).
+release_images() {
+    local home="$1" a
+    shift
+    mkdir -p "$home/.skiff/images"
+    for a in "$@"; do
+        : > "$home/.skiff/images/skiff-9.9.9-test-$a.tar"
+        touch -t 202001010000 "$home/.skiff/images/skiff-9.9.9-test-$a.tar"
+        : > "$home/.skiff/images/skiff-9.9.9-test-$a.sif"
+    done
+}
 chmod +x "$test_dir/bin/"* "$test_dir/fake-bubble"
 export FAKE_BUBBLE="$test_dir/fake-bubble"
 export PATH="$test_dir/bin:$PATH"
@@ -156,10 +176,34 @@ rc=0
 SLURM_JOB_ID=8996 HOME="$test_dir/home-badtmp" SKIFF_TMP_DIR=relative/scratch bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/badtmp.log" 2>&1 || rc=$?
 [ "$rc" -eq 1 ] && grep -q 'SKIFF_TMP_DIR.*absolute path' "$test_dir/badtmp.log" || { echo "bad scratch directory: exit $rc" >&2; cat "$test_dir/badtmp.log" >&2; exit 1; }
 
+# An archive newer than its SIF (an image that `skiff.sh download` did not convert) stops the job
+# before any bubble starts, with nothing converted. The node's check finds the node's own
+# architecture's on the node, and says what to run, before the job's generic line ...
+release_images "$test_dir/home-newer" "$arch"
+touch -t 202101010000 "$test_dir/home-newer/.skiff/images/skiff-9.9.9-test-$arch.tar"
+touch -t 202001010000 "$test_dir/home-newer/.skiff/images/skiff-9.9.9-test-$arch.sif"
+rc=0
+SLURM_JOB_ID=8991 HOME="$test_dir/home-newer" TEST_NODE_CHECK=image bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/newer.log" 2>&1 || rc=$?
+said=$(grep -nxF -- "$(hostname): skiff-9.9.9-test-$arch.tar in $test_dir/home-newer/.skiff/images has not been converted to skiff-9.9.9-test-$arch.sif, and a job's start does not convert it: run 'bash skiff.sh download' first" "$test_dir/newer.log" | cut -d: -f1) || true
+generic=$(grep -nxF -- 'ERROR: 1 node(s) cannot run Skiff; nothing was started.' "$test_dir/newer.log" | cut -d: -f1) || true
+[ "$rc" -eq 1 ] && [ -n "$said" ] && [ -n "$generic" ] && [ "$said" -lt "$generic" ] || { echo "an archive newer than its SIF on the node: exit $rc" >&2; cat "$test_dir/newer.log" >&2; exit 1; }
+if grep -q 'Starting Controller' "$test_dir/newer.log" || [ -e "$test_dir/home-newer/.skiff/conversions" ]; then echo "an archive newer than its SIF on the node: a bubble was started, or an image converted" >&2; exit 1; fi
+# ... and the start's own check finds the other architecture's, which no node of this one checks,
+# and names it in the download that converts it (one without --arch converts only the archives of
+# its own host and of Slurm's nodes, and a home may hold one of neither).
+release_images "$test_dir/home-newer-other" "$arch" "$other"
+touch -t 202101010000 "$test_dir/home-newer-other/.skiff/images/skiff-9.9.9-test-$other.tar"
+touch -t 202001010000 "$test_dir/home-newer-other/.skiff/images/skiff-9.9.9-test-$other.sif"
+rc=0
+SLURM_JOB_ID=8990 HOME="$test_dir/home-newer-other" TEST_NODE_CHECK=image bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/newer-other.log" 2>&1 || rc=$?
+[ "$rc" -eq 1 ] && grep -qF "ERROR: $test_dir/home-newer-other/.skiff/images/skiff-9.9.9-test-$other.sif is missing or older than $test_dir/home-newer-other/.skiff/images/skiff-9.9.9-test-$other.tar: run 'skiff.sh download --arch $other'" "$test_dir/newer-other.log" \
+    || { echo "an archive newer than its SIF of the other architecture: exit $rc" >&2; cat "$test_dir/newer-other.log" >&2; exit 1; }
+if grep -q 'Starting Controller' "$test_dir/newer-other.log" || [ -e "$test_dir/home-newer-other/.skiff/conversions" ]; then echo "an archive newer than its SIF of the other architecture: a bubble was started, or an image converted" >&2; exit 1; fi
+
 # One cluster per job ID, each in a folder of its own: a cluster of skiff.sh start that is alive (its
 # lease is fresh; its supervisor on another host) refuses no Slurm job, and keeps its record and lease.
-mkdir -p "$test_dir/home-launcher/.skiff/launcher" "$test_dir/home-launcher/.skiff/images"
-: > "$test_dir/home-launcher/.skiff/images/skiff-9.9.9-test-$arch.tar"
+mkdir -p "$test_dir/home-launcher/.skiff/launcher"
+release_images "$test_dir/home-launcher" "$arch"
 printf 'job=1000\nhost=another-host\npid=1\nnodes=another-host\noutput=/x\nstarted=then\n' > "$test_dir/home-launcher/.skiff/launcher/cluster"
 date +%s > "$test_dir/home-launcher/.skiff/launcher/1000.lease"
 rc=0
@@ -168,8 +212,8 @@ grep -q 'Starting Controller' "$test_dir/launcher.log" && ! grep -q 'already run
 [ -s "$test_dir/home-launcher/.skiff/launcher/cluster" ] && [ -s "$test_dir/home-launcher/.skiff/launcher/1000.lease" ] || { echo "a Slurm job removed the record or the lease of a cluster of the launcher" >&2; exit 1; }
 # A second supervisor of a job's ID while the first lives (its lease is fresh) is refused before any
 # bubble starts, and the first one's folder and lease stay as they are.
-mkdir -p "$test_dir/home-sameid/.skiff/launcher" "$test_dir/home-sameid/.skiff/clusters/8994" "$test_dir/home-sameid/.skiff/images"
-: > "$test_dir/home-sameid/.skiff/images/skiff-9.9.9-test-$arch.tar"
+mkdir -p "$test_dir/home-sameid/.skiff/launcher" "$test_dir/home-sameid/.skiff/clusters/8994"
+release_images "$test_dir/home-sameid" "$arch"
 echo "the live cluster's" > "$test_dir/home-sameid/.skiff/clusters/8994/kubeconfig"
 date +%s > "$test_dir/home-sameid/.skiff/launcher/8994.lease"
 lease=$(cat "$test_dir/home-sameid/.skiff/launcher/8994.lease")
@@ -184,8 +228,8 @@ if grep -q 'Starting Controller' "$test_dir/sameid.log"; then echo "a live job o
 for gone in "8993 $(( $(date +%s) - 120 ))" "8992 stop $(date +%s)"; do
     job=${gone%% *}
     home="$test_dir/home-gone-$job"
-    mkdir -p "$home/.skiff/launcher" "$home/.skiff/clusters/$job/tls" "$home/.skiff/clusters/$job/.certs/old" "$home/.skiff/images"
-    : > "$home/.skiff/images/skiff-9.9.9-test-$arch.tar"
+    mkdir -p "$home/.skiff/launcher" "$home/.skiff/clusters/$job/tls" "$home/.skiff/clusters/$job/.certs/old"
+    release_images "$home" "$arch"
     touch "$home/.skiff/clusters/$job/kubeconfig" "$home/.skiff/clusters/$job/tls/server-ca.crt" "$home/.skiff/clusters/$job/.certs/old/kubelet.crt"
     echo "${gone#* }" > "$home/.skiff/launcher/$job.lease"
     rc=0
@@ -205,8 +249,8 @@ for mode in 7 0 early empty term termsteps termnolease; do
     [ "$mode" != 7 ] || unset SKIFF_DEV
     export TEST_EMPTY_NODES=0
     [ "$mode" != empty ] || export TEST_EMPTY_NODES=1
-    # the release's archive for each architecture (a cluster whose nodes are of either)
-    mkdir -p "$HOME/.skiff/images"; : > "$HOME/.skiff/images/skiff-9.9.9-test-$arch.tar"; : > "$HOME/.skiff/images/skiff-9.9.9-test-$other.tar"
+    # the release's image for each architecture (a cluster whose nodes are of either)
+    release_images "$HOME" "$arch" "$other"
     rc=0
     if [ "$TEST_CHILD_MODE" = term ]; then
         bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/$mode.log" 2>&1 &
@@ -269,13 +313,12 @@ for mode in 7 0 early empty term termsteps termnolease; do
     if grep -q 'instance stop \[stop options' "$test_dir/$mode.log"; then
         echo "$mode: the clean-up printed Apptainer's usage text" >&2; exit 1
     fi
-    # The job runs the release's images: the SIF of its version for each architecture, made
-    # from its archive.
+    # The job runs the release's images as `skiff.sh download` made them, the SIF of its version
+    # for each architecture, and converts nothing.
+    [ ! -e "$HOME/.skiff/conversions" ] || { echo "$mode: the job converted an image: $(cat "$HOME/.skiff/conversions")" >&2; exit 1; }
     if [ "$mode" != empty ]; then
         for a in "$arch" "$other"; do
-            grep -qx "build --force $HOME/.skiff/images/skiff-9.9.9-test-$a.sif docker-archive://$HOME/.skiff/images/skiff-9.9.9-test-$a.tar" "$HOME/.skiff/conversions" \
-                && grep -q "^Image: $HOME/.skiff/images/skiff-9.9.9-test-$a.sif\$" "$test_dir/$mode.log" \
-                || { echo "$mode: the job did not prepare the release's image for $a: $(cat "$HOME/.skiff/conversions" 2>&1)" >&2; exit 1; }
+            grep -q "^Image: $HOME/.skiff/images/skiff-9.9.9-test-$a.sif\$" "$test_dir/$mode.log" || { echo "$mode: the job did not take the release's image for $a" >&2; cat "$test_dir/$mode.log" >&2; exit 1; }
         done
     fi
     # The network and the MTU come from the probes: the bubbles get the controller's address
@@ -295,7 +338,7 @@ mtu_run() { # mtu_run NAME VAR=value...: run a job that ends at once, leave its 
     shift
     job=$((job + 1))
     rc=0
-    mkdir -p "$test_dir/home-$name/.skiff/images"; : > "$test_dir/home-$name/.skiff/images/skiff-9.9.9-test-$arch.tar"
+    release_images "$test_dir/home-$name" "$arch"
     env SLURM_JOB_ID="$job" HOME="$test_dir/home-$name" TEST_CHILD_MODE=0 "$@" bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/$name.log" 2>&1 || rc=$?
 }
 mtu_run uplink-set SKIFF_UPLINK_MTU=1600
@@ -317,7 +360,7 @@ het_run() { # het_run NAME VAR=value...: a job of two components (controller; wo
     shift
     job=$((job + 1))
     rc=0
-    mkdir -p "$test_dir/home-$name/.skiff/images"; : > "$test_dir/home-$name/.skiff/images/skiff-9.9.9-test-$arch.tar"
+    release_images "$test_dir/home-$name" "$arch"
     env SLURM_JOB_ID="$job" HOME="$test_dir/home-$name" TEST_CHILD_MODE=0 SLURM_HET_SIZE=2 \
         SLURM_JOB_NODELIST_HET_GROUP_0=controller SLURM_JOB_NODELIST_HET_GROUP_1=worker1 "$@" \
         bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/$name.log" 2>&1 || rc=$?

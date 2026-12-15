@@ -625,8 +625,17 @@ out=$(check_cmd SKIFF_DEV=1); status=$?
 expect "and so is development without the uploaded image" "$status:$(grep -c "the development image is not in $checkhome/.skiff/images (neither skiff.sif nor skiff.tar): run 'make develop'" <<< "$out")" "1:1"
 mkdir -p "$checkhome/.skiff/images"; : > "$checkhome/.skiff/images/skiff.tar"
 out=$(check_cmd SKIFF_DEV=1); status=$?
-expect "development with the uploaded archive (the job converts it)" "$status:$(grep -c ': ready for Skiff$' <<< "$out")" "0:1"
+expect "and so is development with the uploaded archive alone, which a job's start does not convert" "$status:$(grep -c "skiff.tar in $checkhome/.skiff/images has not been converted to skiff.sif, and a job's start does not convert it: run 'make develop' first" <<< "$out")" "1:1"
 rm -rf "$checkhome/.skiff/images"; mv "$checkhome/.skiff/images.away" "$checkhome/.skiff/images"
+# a release's archive beside its SIF: made before it (by `skiff.sh download`), or after it (not converted)
+release="skiff-$(cat "$repo_dir/VERSION")-$host_arch"
+: > "$checkhome/.skiff/images/$release.tar"; touch -t 202001010000 "$checkhome/.skiff/images/$release.tar"
+out=$(check_cmd); status=$?
+expect "a release whose SIF was made from its archive is ready" "$status:$(grep -c ': ready for Skiff$' <<< "$out")" "0:1"
+touch -t 202101010000 "$checkhome/.skiff/images/$release.tar"; touch -t 202001010000 "$checkhome/.skiff/images/$release.sif"
+out=$(check_cmd); status=$?
+expect "one whose archive is newer than its SIF is refused, and told to download it again" "$status:$(grep -c "$release.tar in $checkhome/.skiff/images has not been converted to $release.sif, and a job's start does not convert it: run 'bash skiff.sh download' first" <<< "$out"):$(grep -c 'NOT ready for Skiff' <<< "$out")" "1:1:1"
+rm "$checkhome/.skiff/images/$release.tar"; touch "$checkhome/.skiff/images/$release.sif"
 
 # skiff_listed under pipefail with a command that writes line by line (as `apptainer
 # instance list` does): the word is found every time, however many lines follow it.
@@ -660,7 +669,8 @@ expect "executing an unknown command is a usage error" "$status" 2
 # plain, without), a config that says the architecture, a manifest that names them, and tools
 # that only say who they are. archive DIR ARCH LAYER...: such an archive.
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# (A second trap on EXIT replaces the first, so this one removes the node check's folder too.)
+trap 'rm -rf "$nodedir" "$work"' EXIT
 mkdir -p "$work/layer1/opt/skiff/tools/bin" "$work/layer1/opt/skiff/tools/lib" "$work/layer2/etc" "$work/blobs"
 for tool in apptainer slirp4netns socat kubectl; do
     printf '#!/bin/sh\necho "%s version 9.9"\necho "second line"\n' "$tool" > "$work/layer1/opt/skiff/tools/bin/$tool"
@@ -899,5 +909,25 @@ printf '#!/bin/sh\necho "apptainer: version GLIBC_2.34 not found" >&2\nexit 1\n'
 rm "$work/dlhome/.skiff/images/skiff-9.9.9-test-$host_arch.sif"
 out=$(run_download); status=$?
 expect "download: an Apptainer that cannot run here is named, with the guide's section" "$status:$(grep -c 'does not run on this host .*GLIBC_2.34.*Hosts with an old C library' <<< "$out")" "1:1"
+
+# --- a cluster of skiff.sh start whose supervisor is gone ----------------------------------------
+# The next start (or stop) forgets its record and its lease, and names the folder the cluster left
+# with its credentials, which stays: only a job's own end, or a site's clean-up, removes a cluster's
+# folder. A folder that is not there is not named.
+gone="$work/gonehome/.skiff"
+forget() {  # forget: what the next start says of a cluster on another host, whose lease is an hour old
+    mkdir -p "$gone/launcher"
+    printf 'job=1790000001\nhost=another-host\npid=1\nnodes=another-host\noutput=/x\nstarted=then\n' > "$gone/launcher/cluster"
+    echo $(( $(date +%s) - 3600 )) > "$gone/launcher/1790000001.lease"
+    env -i PATH="$PATH" HOME="$work/gonehome" bash -c 'source "$1"; status=0; skiff_launcher_running || status=$?; [ "$status" -eq 2 ] && _skiff_launcher_forget' _ "$repo_dir/scripts/skiff.sh" 2>&1
+}
+mkdir -p "$gone/clusters/1790000001/tls"
+touch "$gone/clusters/1790000001/kubeconfig" "$gone/clusters/1790000001/tls/server-ca.crt"
+out=$(forget); status=$?
+expect "a gone cluster of skiff.sh start: its record and lease are forgotten, and the folder it left is named and kept" \
+    "$status:$(grep -cF "Its cluster's folder $gone/clusters/1790000001, with that cluster's credentials, is left" <<< "$out"):$(ls -A "$gone/launcher" | wc -l | tr -d ' '):$(ls -A "$gone/clusters/1790000001" | tr '\n' ' ')" "0:1:0:kubeconfig tls "
+rm -r "$gone/clusters/1790000001"
+out=$(forget); status=$?
+expect "and one whose folder went with its end names none" "$status:$(grep -c 'is gone; its record is removed' <<< "$out"):$(grep -c "Its cluster's folder" <<< "$out")" "0:1:0"
 
 [ "$failures" -eq 0 ] && echo "skiff-config: all checks passed" || { echo "skiff-config: $failures check(s) failed"; exit 1; }

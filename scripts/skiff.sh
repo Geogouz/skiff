@@ -178,7 +178,9 @@ SKIFF_VOLUMES_DIR="$SKIFF_STATE_DIR/volumes"
 # bubbles see it as /var/lib/skiff, so the clusters of one user never share them. Like the state
 # directory it is fixed: the job's start empties it, its end removes it, and nothing else of Skiff
 # does. A job whose end did not run (its node was lost) leaves it behind, until a job of the same
-# ID starts or the site's own clean-up removes it once Slurm no longer lists the job.
+# ID starts or the site's own clean-up removes it once Slurm no longer lists the job. Of a cluster
+# of skiff.sh start, whose IDs do not come back, the next start or stop names it for the user
+# (_skiff_launcher_forget).
 SKIFF_CLUSTERS_DIR="$SKIFF_STATE_DIR/clusters"
 
 # skiff_cluster_dir JOB: the folder of job JOB's cluster, in SKIFF_CLUSTER_DIR. Fails, saying why,
@@ -918,8 +920,9 @@ _skiff_reachable() {
 
 # skiff_check_images: what the job runs from the shared home and the registries, for the
 # command `skiff.sh check` (the bubbles do not ask again). The Skiff image of the mode must be
-# there (`skiff.sh download` puts it there, in development `make develop`); a node that reaches
-# no registry is warned about, since images that are not in the cache cannot be pulled on it.
+# there, converted to its SIF (`skiff.sh download` puts it there and converts it, in development
+# `make develop`; a job's start converts nothing); a node that reaches no registry is warned
+# about, since images that are not in the cache cannot be pulled on it.
 skiff_check_images() {
     local host errors=0 unreachable="" registry
     host=$(hostname)
@@ -932,6 +935,9 @@ skiff_check_images() {
         else
             echo "$host: the Skiff image of version $SKIFF_VERSION for this node's architecture ($(_skiff_arch)) is not in $SKIFF_IMAGES_DIR: run 'bash skiff.sh download' first, on a node that has Internet access (the login node); if that node is of another architecture and Slurm does not report this one, 'bash skiff.sh download --arch $(_skiff_arch)'" >&2
         fi
+        errors=1
+    elif [ ! -f "$SKIFF_IMAGE_SIF" ] || [ "$SKIFF_IMAGE_TAR" -nt "$SKIFF_IMAGE_SIF" ]; then
+        echo "$host: ${SKIFF_IMAGE_TAR##*/} in $SKIFF_IMAGES_DIR has not been converted to ${SKIFF_IMAGE_SIF##*/}, and a job's start does not convert it: run '$([ "${SKIFF_DEV:-0}" = 1 ] && echo 'make develop' || echo 'bash skiff.sh download')' first" >&2
         errors=1
     fi
     if ! command -v curl >/dev/null 2>&1; then
@@ -1357,7 +1363,7 @@ skiff_bubble() {
     echo "  CIDR: $CIDR"
     echo "  Host IP: $HOST_IP_DETECTED"
 
-    # The image: the SIF of the mode, which skiff.slurm (or `skiff.sh download`) made.
+    # The image: the SIF of the mode, made by `skiff.sh download` (in development, `make develop`).
     skiff_image_files || exit 1
     if [ ! -f "$SKIFF_IMAGE_SIF" ]; then
         echo "Error: $SKIFF_IMAGE_SIF not found (run 'skiff.sh download'; in development, 'make develop')" >&2
@@ -1838,15 +1844,16 @@ skiff_cluster() {
     skiff_launch_checked
 
     # The images the bubbles run: the SIFs of the mode, each node its architecture's
-    # (skiff_image_files), made from their archives when missing or older than the archive
-    # (`skiff.sh download` makes them already; in development `make develop` uploads a new
-    # archive). Each node's check has said that its architecture's is there. What Apptainer
-    # unpacks and converts goes to the scratch directory.
-    echo "Preparing the image..."
+    # (skiff_image_files). `skiff.sh download` makes them from their archives (in development,
+    # `make develop`), and a job's start converts nothing: on a shared home the starts of many jobs
+    # would write the same SIF together, under the clusters that run it. A SIF that is missing or
+    # older than its archive stops the job here. Each node's check has said that its architecture's
+    # is there. A release's archive is named by its architecture, which the advice names too, since
+    # `skiff.sh download` converts the archives of its own host and of Slurm's nodes, and only with
+    # --arch those of an architecture that is neither.
+    echo "Checking the image..."
     skiff_image_files || exit 1
-    mkdir -p "$SKIFF_IMAGES_DIR" "$SKIFF_APPTAINER_TMP"
-    export APPTAINER_TMPDIR="$SKIFF_APPTAINER_TMP"
-    local archive sif archives sifs=0
+    local archive sif archives sifs=0 arch
     if [ "${SKIFF_DEV:-0}" = 1 ]; then
         archives=("$SKIFF_IMAGE_TAR")
     else
@@ -1855,11 +1862,10 @@ skiff_cluster() {
     for archive in "${archives[@]}"; do
         sif="${archive%.tar}.sif"
         if [ -f "$archive" ] && { [ ! -f "$sif" ] || [ "$archive" -nt "$sif" ]; }; then
-            echo "Converting $archive to $sif..."
-            if ! apptainer build --force "$sif" "docker-archive://$archive"; then
-                echo "ERROR: Failed to convert $archive to $sif!" >&2
-                exit 1
-            fi
+            arch=""
+            if [ "${SKIFF_DEV:-0}" != 1 ]; then arch=${archive##*-}; arch=${arch%.tar}; fi
+            echo "ERROR: $sif is missing or older than $archive: run 'skiff.sh download${arch:+ --arch $arch}' (in development, 'make develop'), which converts it; a job's start does not. Nothing was started." >&2
+            exit 1
         fi
         if [ -f "$sif" ]; then
             echo "Image: $sif"
@@ -1867,7 +1873,7 @@ skiff_cluster() {
         fi
     done
     if [ "$sifs" -eq 0 ]; then
-        echo "ERROR: Neither $SKIFF_IMAGE_TAR nor $SKIFF_IMAGE_SIF exists! Run 'skiff.sh download' (in development, 'make develop') first." >&2
+        echo "ERROR: $SKIFF_IMAGE_SIF does not exist: run 'skiff.sh download' (in development, 'make develop') first." >&2
         exit 1
     fi
 
@@ -2014,10 +2020,16 @@ skiff_launcher_running() {
     return 2
 }
 
-# _skiff_launcher_forget: remove the record (and lease) of a cluster whose supervisor is gone.
+# _skiff_launcher_forget: remove the record (and lease) of a cluster whose supervisor is gone. The
+# folder its end did not remove, with the dead cluster's credentials, is named for the user, who
+# removes it: Skiff removes a cluster's folder only at its own job's start and end (see
+# SKIFF_CLUSTERS_DIR).
 _skiff_launcher_forget() {
     echo "The supervisor of job $SKIFF_RUNNING_JOB (PID $SKIFF_RUNNING_PID on $SKIFF_RUNNING_HOST) is gone; its record is removed (its bubbles stop by themselves within ${SKIFF_LEASE_EXPIRY} s of its last heartbeat)." >&2
     rm -f "$SKIFF_LAUNCHER_DIR/cluster" "$SKIFF_LAUNCHER_DIR/$SKIFF_RUNNING_JOB.lease"
+    if [[ "$SKIFF_RUNNING_JOB" =~ ^[0-9]+$ ]] && [ -d "$SKIFF_CLUSTERS_DIR/$SKIFF_RUNNING_JOB" ]; then
+        echo "Its cluster's folder $SKIFF_CLUSTERS_DIR/$SKIFF_RUNNING_JOB, with that cluster's credentials, is left for you to remove once its bubbles have stopped." >&2
+    fi
 }
 
 # _skiff_lease_renew SUPERVISOR: the heartbeat, in the background, for as long as the supervisor
