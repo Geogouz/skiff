@@ -82,13 +82,17 @@ cat > "$test_dir/bin/setsid" <<'EOF'
 mkdir -p "$HOME/.skiff"; echo "$*" >> "$HOME/.skiff/setsid-args"
 exec "$@"
 EOF
+# The stand-in bubble makes the controller's credentials in the job's own folder (what the bubble
+# sees as /var/lib/skiff), and says in stale-seen what of an earlier cluster it found there.
 cat > "$test_dir/fake-bubble" <<'EOF'
 #!/usr/bin/env bash
 if [ "$TEST_CHILD_MODE" = early ]; then exit 9; fi
-mkdir -p "$HOME/.skiff/tls"
+folder="$HOME/.skiff/clusters/$SKIFF_JOB_ID"
+for file in kubeconfig .certs; do [ ! -e "$folder/$file" ] || echo "$folder/$file" >> "$HOME/.skiff/stale-seen"; done
+mkdir -p "$folder/tls"
 echo "$SKIFF_JOB_INSTANCE" >> "$HOME/.skiff/instances"
 echo "$CONTROLLER_IP $SKIFF_UPLINK_MTU $SKIFF_POD_MTU" > "$HOME/.skiff/bubble-env"
-touch "$HOME/.skiff/kubeconfig" "$HOME/.skiff/tls/server-ca.crt"
+touch "$folder/kubeconfig" "$folder/tls/server-ca.crt"
 if [ "$TEST_CHILD_MODE" = term ]; then
     # Until its lease says stop, as the real bubble reads it (it then ends as on a TERM), or a
     # signal ends it.
@@ -152,16 +156,43 @@ rc=0
 SLURM_JOB_ID=8996 HOME="$test_dir/home-badtmp" SKIFF_TMP_DIR=relative/scratch bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/badtmp.log" 2>&1 || rc=$?
 [ "$rc" -eq 1 ] && grep -q 'SKIFF_TMP_DIR.*absolute path' "$test_dir/badtmp.log" || { echo "bad scratch directory: exit $rc" >&2; cat "$test_dir/badtmp.log" >&2; exit 1; }
 
-# One cluster per user, whichever launcher: a cluster of skiff.sh start that is alive (its lease
-# is fresh; its supervisor on another host) refuses the job before any bubble starts.
+# One cluster per job ID, each in a folder of its own: a cluster of skiff.sh start that is alive (its
+# lease is fresh; its supervisor on another host) refuses no Slurm job, and keeps its record and lease.
 mkdir -p "$test_dir/home-launcher/.skiff/launcher" "$test_dir/home-launcher/.skiff/images"
 : > "$test_dir/home-launcher/.skiff/images/skiff-9.9.9-test-$arch.tar"
 printf 'job=1000\nhost=another-host\npid=1\nnodes=another-host\noutput=/x\nstarted=then\n' > "$test_dir/home-launcher/.skiff/launcher/cluster"
 date +%s > "$test_dir/home-launcher/.skiff/launcher/1000.lease"
 rc=0
 SLURM_JOB_ID=8995 HOME="$test_dir/home-launcher" bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/launcher.log" 2>&1 || rc=$?
-[ "$rc" -eq 1 ] && grep -q 'Another Skiff cluster is already running (job 1000, started with skiff.sh start on another-host)' "$test_dir/launcher.log" || { echo "a running cluster of the launcher: exit $rc" >&2; cat "$test_dir/launcher.log" >&2; exit 1; }
-if grep -q 'Starting Controller' "$test_dir/launcher.log"; then echo "a running cluster of the launcher: a bubble was started" >&2; exit 1; fi
+grep -q 'Starting Controller' "$test_dir/launcher.log" && ! grep -q 'already running' "$test_dir/launcher.log" || { echo "a running cluster of the launcher refused a Slurm job: exit $rc" >&2; cat "$test_dir/launcher.log" >&2; exit 1; }
+[ -s "$test_dir/home-launcher/.skiff/launcher/cluster" ] && [ -s "$test_dir/home-launcher/.skiff/launcher/1000.lease" ] || { echo "a Slurm job removed the record or the lease of a cluster of the launcher" >&2; exit 1; }
+# A second supervisor of a job's ID while the first lives (its lease is fresh) is refused before any
+# bubble starts, and the first one's folder and lease stay as they are.
+mkdir -p "$test_dir/home-sameid/.skiff/launcher" "$test_dir/home-sameid/.skiff/clusters/8994" "$test_dir/home-sameid/.skiff/images"
+: > "$test_dir/home-sameid/.skiff/images/skiff-9.9.9-test-$arch.tar"
+echo "the live cluster's" > "$test_dir/home-sameid/.skiff/clusters/8994/kubeconfig"
+date +%s > "$test_dir/home-sameid/.skiff/launcher/8994.lease"
+lease=$(cat "$test_dir/home-sameid/.skiff/launcher/8994.lease")
+rc=0
+SLURM_JOB_ID=8994 HOME="$test_dir/home-sameid" bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/sameid.log" 2>&1 || rc=$?
+[ "$rc" -eq 1 ] && grep -q 'a cluster of job 8994 is already running' "$test_dir/sameid.log" || { echo "a live job of the same ID: exit $rc" >&2; cat "$test_dir/sameid.log" >&2; exit 1; }
+if grep -q 'Starting Controller' "$test_dir/sameid.log"; then echo "a live job of the same ID: a bubble was started" >&2; exit 1; fi
+[ "$(cat "$test_dir/home-sameid/.skiff/clusters/8994/kubeconfig")" = "the live cluster's" ] && [ "$(cat "$test_dir/home-sameid/.skiff/launcher/8994.lease")" = "$lease" ] \
+    || { echo "a live job of the same ID: its folder or its lease was changed" >&2; exit 1; }
+# A job of the same ID that is gone (its lease is older than its expiry, or says stop) refuses
+# nothing, and what it left in the folder is gone before the bubble starts.
+for gone in "8993 $(( $(date +%s) - 120 ))" "8992 stop $(date +%s)"; do
+    job=${gone%% *}
+    home="$test_dir/home-gone-$job"
+    mkdir -p "$home/.skiff/launcher" "$home/.skiff/clusters/$job/tls" "$home/.skiff/clusters/$job/.certs/old" "$home/.skiff/images"
+    : > "$home/.skiff/images/skiff-9.9.9-test-$arch.tar"
+    touch "$home/.skiff/clusters/$job/kubeconfig" "$home/.skiff/clusters/$job/tls/server-ca.crt" "$home/.skiff/clusters/$job/.certs/old/kubelet.crt"
+    echo "${gone#* }" > "$home/.skiff/launcher/$job.lease"
+    rc=0
+    SLURM_JOB_ID=$job HOME="$home" bash "$script_dir/../scripts/skiff.slurm" > "$test_dir/gone-$job.log" 2>&1 || rc=$?
+    grep -q 'Starting Controller' "$test_dir/gone-$job.log" && [ ! -s "$home/.skiff/stale-seen" ] \
+        || { echo "a gone job of the same ID (its lease: ${gone#* }): exit $rc, found by the bubble: $(cat "$home/.skiff/stale-seen" 2>/dev/null)" >&2; cat "$test_dir/gone-$job.log" >&2; exit 1; }
+done
 
 job=9000
 for mode in 7 0 early empty term termsteps termnolease; do
@@ -185,6 +216,11 @@ for mode in 7 0 early empty term termsteps termnolease; do
             sleep 0.1
         done
         grep -q 'Supervising the bubbles' "$test_dir/$mode.log" || { cat "$test_dir/$mode.log"; exit 1; }
+        # While it runs, its cluster's files are in the job's own folder, which only the user can
+        # read, and the job says how to connect with the kubeconfig there.
+        folder=$(ls -ld "$HOME/.skiff/clusters/$SLURM_JOB_ID" 2>/dev/null) || true
+        [[ "$folder" == drwx------* ]] || { echo "$mode: the job's folder is not the user's alone: ${folder:-missing}" >&2; exit 1; }
+        grep -qx "  export KUBECONFIG=$HOME/.skiff/clusters/$SLURM_JOB_ID/kubeconfig" "$test_dir/$mode.log" || { echo "$mode: the job does not say how to connect with its folder's kubeconfig" >&2; cat "$test_dir/$mode.log" >&2; exit 1; }
         if [ "$mode" = termnolease ]; then
             # (a directory in the lease's place: `stop` cannot be written there, whatever renews it)
             lease="$HOME/.skiff/launcher/$SLURM_JOB_ID.lease"
@@ -198,6 +234,8 @@ for mode in 7 0 early empty term termsteps termnolease; do
         case "$mode" in 7) expected=7 ;; early) expected=9 ;; *) expected=1 ;; esac
     fi
     check_result "$mode" "$expected" "$rc"
+    # The job's folder goes with the job, however it ended.
+    [ ! -e "$HOME/.skiff/clusters/$SLURM_JOB_ID" ] || { echo "$mode: the job's folder was left behind: $(ls -A "$HOME/.skiff/clusters/$SLURM_JOB_ID")" >&2; exit 1; }
     # Told to end, the job tells its bubbles to stop through their lease and signals none of its
     # steps, whether Slurm lists them or not, and the lease goes with the job; where the lease
     # cannot be written, it signals the tasks of each step instead (TERM, so the bubble drains its
@@ -272,8 +310,8 @@ mtu_run bad-network SKIFF_NETWORK=10.0.1.5 TEST_PROBE=real
 [ "$rc" -eq 1 ] && grep -q 'SKIFF_NETWORK.*not auto, an interface name' "$test_dir/bad-network.log" || { echo "an invalid SKIFF_NETWORK was not refused: exit $rc" >&2; cat "$test_dir/bad-network.log" >&2; exit 1; }
 
 # A heterogeneous job (sbatch ... : ...): the nodes of its components, in order, the first the
-# controller's, and the step of each bubble in its node's component. Its own components, which
-# squeue lists as JOB+0 and JOB+1, are not another cluster; another Skiff job still is.
+# controller's, and the step of each bubble in its node's component. Neither its own components,
+# which squeue lists as JOB+0 and JOB+1, nor another Skiff job refuse it.
 het_run() { # het_run NAME VAR=value...: a job of two components (controller; worker1) that ends at once
     local name="$1"
     shift
@@ -291,4 +329,4 @@ grep -q '^  Nodes: controller worker1$' "$test_dir/het.log" \
     && grep -q -- '-w worker1 --het-group=1 --exclusive --cpus-per-task=8 bash' "$test_dir/home-het/.skiff/step-args" \
     || { echo "a heterogeneous job: its nodes, or the component of their steps, were not taken: exit $rc" >&2; cat "$test_dir/het.log" "$test_dir/home-het/.skiff/step-args" >&2; exit 1; }
 het_run het-other TEST_LISTED=other
-[ "$rc" -eq 1 ] && grep -q 'Another Skiff cluster job is already running (Job IDs: 4242)' "$test_dir/het-other.log" || { echo "another Skiff job beside a heterogeneous one was not refused: exit $rc" >&2; cat "$test_dir/het-other.log" >&2; exit 1; }
+grep -q 'Starting Controller' "$test_dir/het-other.log" && ! grep -q 'already running' "$test_dir/het-other.log" || { echo "another Skiff job refused a heterogeneous one: exit $rc" >&2; cat "$test_dir/het-other.log" >&2; exit 1; }

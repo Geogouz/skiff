@@ -20,7 +20,7 @@ e2e_require_nodes 2
 mapfile -t NODES < <(e2e_all_nodes)
 declare -A IPS
 for node in "${NODES[@]}"; do IPS[$node]=$(runtime_node_ip "$node"); done
-CONTROLLER_IP=$(sed -n 's|.*server: https://\([^:]*\):6443.*|\1|p' "${HOME}/.skiff/kubeconfig" | sed -n 1p)
+CONTROLLER_IP=$(sed -n 's|.*server: https://\([^:]*\):6443.*|\1|p' "$(e2e_kubeconfig)" | sed -n 1p)
 e2e_assert_nonempty "controller address" "$CONTROLLER_IP"
 WORKER_IP=""
 for node in "${NODES[@]}"; do [ "${IPS[$node]}" = "$CONTROLLER_IP" ] || WORKER_IP="${IPS[$node]}"; done
@@ -155,6 +155,8 @@ second_boot() {
     local job node status
     job=$(submit_job)
     printf '%s\n' "$job" > "${E2E_LOGDIR}/overlay-job-id"
+    # (from here on the case's cluster, whose kubeconfig is in its own job's folder: e2e_kubeconfig)
+    export SKIFF_JOB_ID="$job"
     e2e_wait_condition 300 "a fresh $E2E_NODES-node cluster" cluster_ready
     for node in "${NODES[@]}"; do
         status=$(runtime_plaidctl "$node" status)

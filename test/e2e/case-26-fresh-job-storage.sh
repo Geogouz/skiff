@@ -142,6 +142,8 @@ fresh_job() {
     job=$(e2e_submit)
     [[ "$job" =~ ^[0-9]+$ ]] || e2e_die "cannot submit a new job"
     printf '%s\n' "$job" > "${E2E_LOGDIR}/fresh-job-id"
+    # (from here on the case's cluster, whose kubeconfig is in its own job's folder: e2e_kubeconfig)
+    export SKIFF_JOB_ID="$job"
     e2e_wait_condition 300 "the new cluster is ready" cluster_ready
 
     e2e_assert_eq "the new cluster has no volumes of the old one" "$(count_objects pv)" 0

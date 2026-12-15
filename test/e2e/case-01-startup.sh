@@ -79,6 +79,8 @@ if [ "\${NO_TEARDOWN:-0}" != "1" ]; then
     e2e_log "Starting a second cluster (\$E2E_LAUNCHER)"
     NEW_JOB=\$(e2e_submit)
     [[ "\$NEW_JOB" =~ ^[0-9]+\$ ]] || e2e_die "cannot start the second cluster"
+    # (from here on the suite's cluster, whose kubeconfig is in its own job's folder: e2e_kubeconfig)
+    export SKIFF_JOB_ID="\$NEW_JOB"
 
     e2e_wait_condition 300 "$E2E_NODES nodes ready (2nd time)" check_nodes_ready
     NEW_HOSTS=\$(e2e_job_hosts "\$NEW_JOB" | tr '\n' ' ')
@@ -122,7 +124,7 @@ e2e_require_nodes 1
 # The documented quickstart: kubectl on a host outside the bubble, with the
 # credentials the job writes to the shared home. Check it from both hosts.
 host_sees_nodes_ready() {  # host_sees_nodes_ready [ADDRESS]: local when ADDRESS is empty or omitted
-    local command='KUBECONFIG=$HOME/.skiff/kubeconfig kubectl --request-timeout=10s get nodes --no-headers 2>/dev/null | grep -c " Ready"'
+    local command="KUBECONFIG=\$HOME/.skiff/clusters/$SKIFF_JOB_ID/kubeconfig kubectl --request-timeout=10s get nodes --no-headers 2>/dev/null | grep -c ' Ready'"
     local ready
     if [ -z "${1:-}" ]; then
         ready=$(bash -c "$command") || true

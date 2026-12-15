@@ -396,7 +396,9 @@ run_fresh_job_storage() {
 # Service range (and with it another API and DNS address), domain and MTU, and a scratch
 # directory outside /tmp. Its results are required under labels of their own (T18-alt-...,
 # T32-alt-..., E2E-17-alt), so a run cannot qualify without it. The cluster of the run is
-# replaced for it (one Skiff job per user), and a fresh default one replaces it afterwards.
+# replaced for it (a node holds one cluster at a time), and a fresh default one replaces it
+# afterwards. Each is the suite's cluster while it runs (SKIFF_JOB_ID), whose kubeconfig is in its
+# own job's folder (e2e_kubeconfig).
 ALT_NETWORK_SETTINGS=(SKIFF_POD_CIDR=10.0.64.0/18 SKIFF_SERVICE_CIDR=10.201.0.0/16 SKIFF_CLUSTER_DNS=10.201.0.10
     SKIFF_CLUSTER_DOMAIN=lab.test SKIFF_POD_MTU=1400 "SKIFF_TMP_DIR=/var/tmp/skiff-alt-$(id -u)")
 run_alternative_network() {
@@ -407,6 +409,8 @@ run_alternative_network() {
     alt=$(e2e_submit "${ALT_NETWORK_SETTINGS[@]}")
     if [[ "$alt" =~ ^[0-9]+$ ]]; then
         printf '%s\n' "$alt" >> "${E2E_LOGDIR}/matrix-job-ids"
+        SKIFF_JOB_ID="$alt"
+        export SKIFF_JOB_ID
         if e2e_wait_condition 300 "the cluster on the alternative settings" matrix_ready; then
             run_script "E2E-17-alt" env "${ALT_NETWORK_SETTINGS[@]}" E2E_CONFIG_VARIANT=-alt SKIFF_JOB_ID="$alt" "$E2E_DIR/case-17-network-config.sh"
         else

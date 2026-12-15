@@ -56,9 +56,7 @@ census() {
 census_value() { printf '%s' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 
 start_client() {
-    local kubeconfig="${KUBECONFIG:-}"
-    [ -f "$kubeconfig" ] || kubeconfig="$HOME/.skiff/kubeconfig"
-    ( exec "${E2E_KUBECTL:-kubectl}" --kubeconfig "$kubeconfig" "$@" ) > /dev/null 2>&1 &
+    ( exec "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" "$@" ) > /dev/null 2>&1 &
     CLIENT=$!
 }
 

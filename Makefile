@@ -209,7 +209,7 @@ e2e-images:
 		'export PATH="$$HOME/.skiff/tools/$$(uname -m)/bin:$$PATH"; apptainer build --force ~/.skiff/images/skiff-e2e-fixture.sif docker-archive://$$HOME/.skiff/images/skiff-e2e-fixture.tar && apptainer build --force ~/.skiff/images/skiff-e2e-fixture-user.sif docker-archive://$$HOME/.skiff/images/skiff-e2e-fixture-user.tar'
 
 	@echo "Writing fixture env file..."
-	@printf 'export FIXTURE_IMAGE_TAG="%s"\nexport FIXTURE_IMAGE="/var/lib/skiff/images/skiff-e2e-fixture.sif"\nexport FIXTURE_USER_IMAGE="/var/lib/skiff/images/skiff-e2e-fixture-user.sif"\n' \
+	@printf 'export FIXTURE_IMAGE_TAG="%s"\nexport FIXTURE_IMAGE="/root/.skiff/images/skiff-e2e-fixture.sif"\nexport FIXTURE_USER_IMAGE="/root/.skiff/images/skiff-e2e-fixture-user.sif"\n' \
 		"$(GIT_COMMIT_SHORT)" > /tmp/skiff-images/fixture.env
 	test/vagrant/transport.sh upload /tmp/skiff-images/fixture.env .skiff/fixture.env controller
 

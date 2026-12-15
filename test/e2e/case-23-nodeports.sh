@@ -13,6 +13,9 @@ source "$SCRIPT_DIR/lib/common.sh"
 source "$SCRIPT_DIR/lib/fixture.sh"
 source "$SCRIPT_DIR/lib/runtime.sh"
 
+# The running job's ID names its folder (clusters/<job ID>), where the API sockets of its nodes'
+# slirp4netns are.
+[[ "${SKIFF_JOB_ID:-}" =~ ^[0-9]+$ ]] || e2e_die "case 23 needs the running job's ID (SKIFF_JOB_ID)"
 NS=$(e2e_namespace 23)
 e2e_require_nodes 1
 # The clients of a node's ports are the other nodes' hosts (see above): a cluster of one has none.
@@ -27,7 +30,7 @@ for node in "${NODES[@]}"; do
     ENGINE[$node]="${cidr%.*}.2"
 done
 for i in "${!NODES[@]}"; do OTHER[${NODES[$i]}]=${NODES[$(( (i + 1) % ${#NODES[@]} ))]}; done
-API_HOST=$(sed -n 's|.*server: https://\([^:]*\):6443.*|\1|p' "${HOME}/.skiff/kubeconfig" | sed -n 1p)
+API_HOST=$(sed -n 's|.*server: https://\([^:]*\):6443.*|\1|p' "$(e2e_kubeconfig)" | sed -n 1p)
 CONTROLLER=""
 for node in "${NODES[@]}"; do [ "${IPS[$node]}" != "$API_HOST" ] || CONTROLLER=$node; done
 
@@ -43,7 +46,8 @@ e2e_cleanup_register stop_holder
 
 # ---------------------------------------------------------------------------
 # Helpers: commands on a node's host (through a base64 string, as quoting survives), slirp4netns's
-# API on that host, requests from a host, and what a Service's node ports are.
+# API on that host (its socket is in the job's folder), requests from a host, and what a Service's
+# node ports are.
 # ---------------------------------------------------------------------------
 host_sh() {  # host_sh NODE COMMAND: run a command on the node's physical host
     local b64
@@ -51,7 +55,7 @@ host_sh() {  # host_sh NODE COMMAND: run a command on the node's physical host
     runtime_ssh_node "${IPS[$1]}" "echo '$b64' | base64 -d | bash"
 }
 slirp_api() {  # slirp_api NODE JSON: one request to the node's slirp4netns
-    host_sh "$1" "inst=\$(apptainer instance list | awk 'NR>1 && \$1 ~ /^bubble[0-9]+\$/ {print \$1}'); printf '%s' '$2' | socat -t 2 - UNIX-CONNECT:\$HOME/.skiff/slirp-\${inst}.sock"
+    host_sh "$1" "inst=\$(apptainer instance list | awk 'NR>1 && \$1 ~ /^bubble[0-9]+\$/ {print \$1}'); printf '%s' '$2' | socat -t 2 - UNIX-CONNECT:\$HOME/.skiff/clusters/${SKIFF_JOB_ID}/slirp-\${inst}.sock"
 }
 forwards() {  # forwards NODE: "proto host_addr:port->guest_addr:port id" lines
     slirp_api "$1" '{"execute":"list_hostfwd"}' | python3 -c '

@@ -30,14 +30,14 @@ case "\${1:-}:\${2:-}" in
 esac
 exec "$real_bash" "\$@"
 EOF
-# The bubble: says what it was given, makes the controller's credentials, and ends as the real one
-# does when its lease says stop (the bubble's own test covers the real one).
+# The bubble: says what it was given, makes the controller's credentials in the job's own folder,
+# and ends as the real one does when its lease says stop (the bubble's own test covers the real one).
 cat > "$test_dir/fake-bubble" <<EOF
 #!$real_bash
-mkdir -p "\$HOME/.skiff/tls"
+mkdir -p "\$HOME/.skiff/clusters/\$SKIFF_JOB_ID/tls"
 { echo "id=\$1 role=\$SKIFF_ROLE job=\$SKIFF_JOB_ID instance=\$SKIFF_JOB_INSTANCE lease=\${SKIFF_LEASE:-}"; echo "slurm=\$(compgen -e | grep -c '^SLURM_' || true)"; } >> "\$HOME/.skiff/bubble-env"
 echo "id=\$1 pprof=\${PLAID_PPROF_SOCKET:-} other=\${TEST_OTHER:-}" >> "\$HOME/.skiff/bubble-passed"
-touch "\$HOME/.skiff/kubeconfig" "\$HOME/.skiff/tls/server-ca.crt"
+touch "\$HOME/.skiff/clusters/\$SKIFF_JOB_ID/kubeconfig" "\$HOME/.skiff/clusters/\$SKIFF_JOB_ID/tls/server-ca.crt"
 echo "stand-in bubble \$1 is up"
 [ ! -e "\$HOME/.skiff/bubble\$1-exits" ] || exit 9
 [ "\${TEST_BUBBLE:-run}" != early ] || exit 9
@@ -83,14 +83,18 @@ if [ "$rc" -eq 0 ] && [[ "$job" =~ ^[0-9]+$ ]] && grep -q "^Started Skiff cluste
 else
     fail "start: rc $rc, record job '$job': $out"
 fi
+grep -qx "  export KUBECONFIG=$HOME/.skiff/clusters/$job/kubeconfig" <<< "$out" && pass "start says how to connect, with the kubeconfig in the job's own folder" || fail "start's connect line: $out"
 for i in $(seq 1 50); do grep -q 'Supervising the bubbles' "$test_dir/work/skiff-cluster-$job.out" 2>/dev/null && break; sleep 0.1; done
 grep -q 'Supervising the bubbles' "$test_dir/work/skiff-cluster-$job.out" && pass "the job runs in the background, its output in the file" || fail "the job did not come up: $(cat "$test_dir/work/skiff-cluster-$job.out")"
+folder=$(ls -ld "$HOME/.skiff/clusters/$job" 2>/dev/null) || true
+[[ "$folder" == drwx------* ]] && [ -f "$HOME/.skiff/clusters/$job/kubeconfig" ] && pass "its cluster's files are in the job's own folder, the user's alone" || fail "the job's folder: ${folder:-missing}"
 grep -q '^checked=' "$HOME/.skiff/launcher/cluster" && grep -q 'Checking the nodes' "$test_dir/work/skiff-cluster-$job.out" && pass "start returned once the nodes had passed their checks" || fail "the record does not say the nodes were checked: $(cat "$HOME/.skiff/launcher/cluster")"
 grep -Eq "^id=1 role=controller job=$job instance=$job-[0-9a-f]{8} lease=$HOME/.skiff/launcher/$job.lease\$" "$HOME/.skiff/bubble-env" \
     && pass "the bubble is the controller of the job, with the job's volume directory name and its lease" || fail "the bubble was given: $(cat "$HOME/.skiff/bubble-env")"
 out=$(run_skiff status 2>&1) && rc=0 || rc=$?
 [ "$rc" -eq 0 ] && grep -q "^Skiff cluster job $job: running since" <<< "$out" && grep -q "supervisor: PID [0-9]* on $(hostname)" <<< "$out" \
-    && pass "status shows the running cluster" || fail "status: rc $rc: $out"
+    && grep -qx "  connect:    export KUBECONFIG=$HOME/.skiff/clusters/$job/kubeconfig" <<< "$out" \
+    && pass "status shows the running cluster, and how to connect to it" || fail "status: rc $rc: $out"
 lease1=$(cat "$HOME/.skiff/launcher/$job.lease"); sleep 2.2; lease2=$(cat "$HOME/.skiff/launcher/$job.lease")
 [[ "$lease1" =~ ^[0-9]+$ && "$lease2" =~ ^[0-9]+$ && "$lease2" -gt "$lease1" ]] && pass "the supervisor renews its lease" || fail "the lease was '$lease1', then '$lease2'"
 out=$(run_skiff start 2>&1) && rc=0 || rc=$?
@@ -99,6 +103,7 @@ out=$(run_skiff start 2>&1) && rc=0 || rc=$?
 out=$(run_skiff stop 2>&1) && rc=0 || rc=$?
 if [ "$rc" -eq 0 ] && grep -q "^Stopped. Its output: $test_dir/work/skiff-cluster-$job.out" <<< "$out"; then pass "stop waits until the cluster is gone"; else fail "stop: rc $rc: $out"; fi
 [ ! -e "$HOME/.skiff/launcher/cluster" ] && [ ! -e "$HOME/.skiff/launcher/$job.lease" ] && pass "its record and lease are gone" || fail "the record or the lease is left: $(ls "$HOME/.skiff/launcher")"
+[ ! -e "$HOME/.skiff/clusters/$job" ] && pass "and so is the job's folder" || fail "the job's folder is left: $(ls -A "$HOME/.skiff/clusters/$job")"
 grep -qx stopped-by-lease "$HOME/.skiff/bubble-events" 2>/dev/null && pass "the bubble was told to stop by the lease" || fail "the bubble was not stopped by its lease"
 [ "$(cat "$HOME/.skiff/job-results/$job.exit" 2>/dev/null)" = 143 ] && grep -q '^observed: received SIGTERM' "$HOME/.skiff/job-results/$job.cause" \
     && pass "the job's exit status and cause are recorded, as a Slurm job's are" || fail "exit '$(cat "$HOME/.skiff/job-results/$job.exit" 2>&1)', cause: $(cat "$HOME/.skiff/job-results/$job.cause" 2>&1)"
@@ -156,17 +161,24 @@ for i in $(seq 1 50); do [ -s "$HOME/.skiff/bubble-env" ] && break; sleep 0.1; d
 [ "$job" != 77 ] && grep -qx 'slurm=0' "$HOME/.skiff/bubble-env" && pass "a start inside a Slurm allocation passes none of its variables on" || fail "Slurm variables: job $job, $(cat "$HOME/.skiff/bubble-env" 2>&1)"
 run_skiff stop > /dev/null 2>&1 || fail "stop (Slurm variables)"
 
-# --- one cluster per user, whichever launcher -----------------------------------------------
+# --- one cluster per job ID, each in a folder of its own --------------------------------------
+# A running Slurm job of the user's (one that squeue lists) does not refuse a cluster of the
+# launcher; one cluster of the launcher at a time is still the launcher's own rule.
 new_home slurmjob
 cat > "$test_dir/bin/squeue" <<'EOF'
 #!/bin/sh
 echo 4242
 EOF
 chmod +x "$test_dir/bin/squeue"
-out=$(TEST_FG=1 run_skiff run 2>&1) && rc=0 || rc=$?
+out=$(run_skiff start 2>&1) && rc=0 || rc=$?
+job=$(record_job) || true
+for i in $(seq 1 50); do grep -q 'Supervising the bubbles' "$test_dir/work/skiff-cluster-$job.out" 2>/dev/null && break; sleep 0.1; done
+[ "$rc" -eq 0 ] && [ -n "$job" ] && grep -q "^Started Skiff cluster job $job on " <<< "$out" && grep -q 'Supervising the bubbles' "$test_dir/work/skiff-cluster-$job.out" \
+    && pass "a running Slurm job of the user's refuses no cluster of the launcher" || fail "with a Slurm job running: rc $rc: $out"
+out=$(run_skiff stop 2>&1) && rc=0 || rc=$?
 rm -f "$test_dir/bin/squeue"
-[ "$rc" -eq 1 ] && grep -q 'Another Skiff cluster job is already running (Job IDs: 4242)' <<< "$out" && [ ! -e "$HOME/.skiff/launcher/cluster" ] \
-    && pass "a running Slurm job of the user's refuses a cluster of the launcher" || fail "with a Slurm job running: rc $rc: $out"
+[ "$rc" -eq 0 ] && [ ! -e "$HOME/.skiff/launcher/cluster" ] && [ "$(cat "$HOME/.skiff/job-results/$job.exit" 2>/dev/null)" = 143 ] \
+    && pass "and stop ends it" || fail "stop beside a Slurm job: rc $rc: $out"
 # A cluster of the launcher on another host, alive by its lease, refuses one here; a lease that is old does not.
 new_home elsewhere
 mkdir -p "$HOME/.skiff/launcher"

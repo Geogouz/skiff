@@ -35,10 +35,10 @@ A Slurm job starts a [K3s](https://k3s.io/) cluster of the nodes it is given, ea
    sbatch --nodes=2 skiff.slurm
    ```
 
-5. **Use** it. When the job's output (`skiff-cluster-<job ID>.out`) says how to connect, point `kubectl` at it:
+5. **Use** it. When the job's output (`skiff-cluster-<job ID>.out`) says how to connect, point `kubectl` at the kubeconfig in the job's own folder. The output prints that first line with the job's ID, ready to copy.
 
    ```bash
-   export KUBECONFIG=${HOME}/.skiff/kubeconfig
+   export KUBECONFIG=${HOME}/.skiff/clusters/<job ID>/kubeconfig
    export PATH=${HOME}/.skiff/tools/$(uname -m)/bin:${PATH}
    kubectl get nodes
    ```

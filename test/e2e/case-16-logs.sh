@@ -170,7 +170,7 @@ attempts() {
     local follow_out
     follow_out=$(mktemp)
     e2e_cleanup_register "rm -f $follow_out"
-    ( exec "${E2E_KUBECTL:-kubectl}" --kubeconfig "${KUBECONFIG:-$HOME/.skiff/kubeconfig}" logs -f e2e16-restart -n "$NS" ) > "$follow_out" 2>&1 &
+    ( exec "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" logs -f e2e16-restart -n "$NS" ) > "$follow_out" 2>&1 &
     local follow=$!
     restarted() { [ "$(restarts e2e16-restart)" -ge 1 ]; }
     e2e_wait_condition 120 "the container is restarted" restarted
@@ -230,7 +230,7 @@ follow_tail() {
     e2e_wait_condition 90 "the pod runs" started_live
     sleep 4
     local out
-    out=$(timeout 6 kubectl --kubeconfig "${KUBECONFIG:-$HOME/.skiff/kubeconfig}" logs -f --tail=0 e2e16-live -n "$NS" 2>&1 || true)
+    out=$(timeout 6 kubectl --kubeconfig "$(e2e_kubeconfig)" logs -f --tail=0 e2e16-live -n "$NS" 2>&1 || true)
     if printf '%s' "$out" | e2e_grep_q 'seq=1 out'; then e2e_fail "tail 0 with follow replayed the past: $out"; fi
     e2e_assert_contains "new records arrive" "$out" "out"
 }

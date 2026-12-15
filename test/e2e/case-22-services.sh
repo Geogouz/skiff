@@ -30,7 +30,7 @@ for node in "${NODES[@]}"; do
     cidr=$(e2e_kubectl get node "$node" -o jsonpath='{.spec.podCIDR}')
     ENGINE[$node]="${cidr%.*}.2" # the .2 of the /24 node network: what backends see as the source
 done
-API_HOST=$(sed -n 's|.*server: https://\([^:]*\):6443.*|\1|p' "${HOME}/.skiff/kubeconfig" | sed -n 1p)
+API_HOST=$(sed -n 's|.*server: https://\([^:]*\):6443.*|\1|p' "$(e2e_kubeconfig)" | sed -n 1p)
 
 e2e_kubectl create namespace "$NS"
 e2e_cleanup_register "e2e_kubectl delete namespace $NS --ignore-not-found --grace-period=2 --timeout=90s"

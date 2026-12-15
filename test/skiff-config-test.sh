@@ -128,6 +128,14 @@ expect "what is below it follows" "$(derived SKIFF_APPTAINER_TMP SKIFF_TMP_DIR=/
 expect "the state directory is the home's ~/.skiff" "$(derived SKIFF_STATE_DIR HOME=/home/u)" /home/u/.skiff
 expect "and cannot be overridden" "$(derived SKIFF_STATE_DIR HOME=/home/u SKIFF_STATE_DIR=/elsewhere)" /home/u/.skiff
 expect "the volumes are below the state directory" "$(derived SKIFF_VOLUMES_DIR HOME=/home/u)" /home/u/.skiff/volumes
+expect "so are the clusters' own folders" "$(derived SKIFF_CLUSTERS_DIR HOME=/home/u)" /home/u/.skiff/clusters
+expect "and they cannot be put elsewhere" "$(derived SKIFF_CLUSTERS_DIR HOME=/home/u SKIFF_CLUSTERS_DIR=/elsewhere)" /home/u/.skiff/clusters
+cluster_dir() { env -i PATH="$PATH" HOME=/home/u bash -c 'source "$1"; skiff_cluster_dir "$2" && echo "$SKIFF_CLUSTER_DIR"' _ "$repo_dir/scripts/skiff.sh" "$1" 2>&1; }
+expect "a job's folder is named by its ID" "$(cluster_dir 4711)" /home/u/.skiff/clusters/4711
+for id in "" ../4711 4711/x 12a; do
+    out=$(cluster_dir "$id"); status=$?
+    expect "a job ID '$id', which is not a number, names no folder" "$status:$(grep -c 'is not a job ID' <<< "$out")" "1:1"
+done
 id1=$(env -i PATH="$PATH" SKIFF_JOB_ID=4711 bash -c 'source "$1"; skiff_new_instance_id' _ "$repo_dir/scripts/skiff.sh")
 id2=$(env -i PATH="$PATH" SKIFF_JOB_ID=4711 bash -c 'source "$1"; skiff_new_instance_id' _ "$repo_dir/scripts/skiff.sh")
 [[ "$id1" =~ ^4711-[0-9a-f]{8}$ ]] && echo "PASS an instance name is the job ID and eight hexadecimal digits" || { echo "FAIL instance name '$id1'"; failures=$((failures + 1)); }

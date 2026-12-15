@@ -48,9 +48,7 @@ EOF
 # request timeout), with CLIENT set to the PID of kubectl itself, so that killing
 # it is the client vanishing.
 start_client() {
-    local kubeconfig="${KUBECONFIG:-}"
-    [ -f "$kubeconfig" ] || kubeconfig="$HOME/.skiff/kubeconfig"
-    ( exec "${E2E_KUBECTL:-kubectl}" --kubeconfig "$kubeconfig" "$@" ) > /dev/null 2>&1 &
+    ( exec "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" "$@" ) > /dev/null 2>&1 &
     CLIENT=$!
 }
 
@@ -81,8 +79,8 @@ kubectl_cp() {
     local dir
     dir=$(mktemp -d)
     head -c 65536 /dev/urandom > "$dir/in.bin"
-    "${E2E_KUBECTL:-kubectl}" --kubeconfig "${KUBECONFIG:-$HOME/.skiff/kubeconfig}" cp "$dir/in.bin" "$NS/$POD:/tmp/in.bin"
-    "${E2E_KUBECTL:-kubectl}" --kubeconfig "${KUBECONFIG:-$HOME/.skiff/kubeconfig}" cp "$NS/$POD:/tmp/in.bin" "$dir/out.bin"
+    "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" cp "$dir/in.bin" "$NS/$POD:/tmp/in.bin"
+    "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" cp "$NS/$POD:/tmp/in.bin" "$dir/out.bin"
     e2e_assert_eq "the file came back unchanged" "$(cmp -s "$dir/in.bin" "$dir/out.bin" && echo same || echo different)" same
     rm -rf "$dir"
 }
@@ -113,7 +111,7 @@ e2e_subcase_run T17-exec-streams exec_streams
 # ---------------------------------------------------------------------------
 exec_terminal() {
     local out rc=0
-    out=$(python3 "$SCRIPT_DIR/lib/pty_client.py" -- "${E2E_KUBECTL:-kubectl}" --kubeconfig "${KUBECONFIG:-$HOME/.skiff/kubeconfig}" \
+    out=$(python3 "$SCRIPT_DIR/lib/pty_client.py" -- "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" \
         exec -it "$POD" -n "$NS" -- sh) || rc=$?
     e2e_log "terminal client:"$'\n'"$out"
     e2e_assert_eq "terminal client checks" "$rc" "0"
@@ -236,7 +234,7 @@ resources() {
         kill -9 "$client" 2>/dev/null || true
         e2e_wait_condition 30 "the command is gone" no_sleep 303
     done
-    python3 "$SCRIPT_DIR/lib/pty_client.py" -- "${E2E_KUBECTL:-kubectl}" --kubeconfig "${KUBECONFIG:-$HOME/.skiff/kubeconfig}" \
+    python3 "$SCRIPT_DIR/lib/pty_client.py" -- "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" \
         exec -it "$POD" -n "$NS" -- sh > /dev/null
     sleep 5
     after=$(skifflet_descriptors)

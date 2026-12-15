@@ -12,10 +12,23 @@ if [ -f "${HOME}/.skiff/fixture.env" ]; then
     . "${HOME}/.skiff/fixture.env"
 fi
 FIXTURE_IMAGE_TAG="${FIXTURE_IMAGE_TAG:-3b2c5f4}"
-FIXTURE_IMAGE="${FIXTURE_IMAGE:-/var/lib/skiff/images/skiff-e2e-fixture.sif}"
+FIXTURE_IMAGE="${FIXTURE_IMAGE:-/root/.skiff/images/skiff-e2e-fixture.sif}"
 # The same image with a named USER (appuser, 4321:4322), for the tests of the image's user.
-FIXTURE_USER_IMAGE="${FIXTURE_USER_IMAGE:-/var/lib/skiff/images/skiff-e2e-fixture-user.sif}"
-FIXTURE_REGISTRY="${FIXTURE_REGISTRY:-/var/lib/skiff/images}"
+FIXTURE_USER_IMAGE="${FIXTURE_USER_IMAGE:-/root/.skiff/images/skiff-e2e-fixture-user.sif}"
+FIXTURE_REGISTRY="${FIXTURE_REGISTRY:-/root/.skiff/images}"
+# A fixture.env that an older `make e2e-images` wrote names the images below /var/lib/skiff/images,
+# which was ~/.skiff/images in the bubbles while both paths were bound to ~/.skiff. /var/lib/skiff
+# is now the job's own cluster folder, where no image is, and the same files are below
+# /root/.skiff/images, where such a name is read.
+_fixture_moved() {
+    case "$1" in
+        /var/lib/skiff/images|/var/lib/skiff/images/*) printf '%s\n' "/root/.skiff/images${1#/var/lib/skiff/images}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+FIXTURE_IMAGE=$(_fixture_moved "$FIXTURE_IMAGE")
+FIXTURE_USER_IMAGE=$(_fixture_moved "$FIXTURE_USER_IMAGE")
+FIXTURE_REGISTRY=$(_fixture_moved "$FIXTURE_REGISTRY")
 
 
 # ---------------------------------------------------------------------------

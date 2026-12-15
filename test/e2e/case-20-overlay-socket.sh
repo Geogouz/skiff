@@ -11,6 +11,9 @@ source "$SCRIPT_DIR/lib/common.sh"
 source "$SCRIPT_DIR/lib/fixture.sh"
 source "$SCRIPT_DIR/lib/runtime.sh"
 
+# The running job's ID names its folder (clusters/<job ID>), where the API sockets of its nodes'
+# slirp4netns are.
+[[ "${SKIFF_JOB_ID:-}" =~ ^[0-9]+$ ]] || e2e_die "case 20 needs the running job's ID (SKIFF_JOB_ID)"
 NS=$(e2e_namespace 20)
 e2e_require_nodes 1
 mapfile -t NODES < <(e2e_all_nodes)
@@ -54,7 +57,7 @@ no_forward() {
         ip="${IPS[$node]}"
         inst=$(runtime_ssh_node "$ip" "apptainer instance list | awk 'NR>1 && \$1 ~ /^bubble[0-9]+\$/ {print \$1}'")
         e2e_assert_nonempty "bubble on $node" "$inst"
-        list=$(runtime_ssh_node "$ip" "printf '{\"execute\":\"list_hostfwd\"}' | socat -t 2 - UNIX-CONNECT:\$HOME/.skiff/slirp-${inst}.sock")
+        list=$(runtime_ssh_node "$ip" "printf '{\"execute\":\"list_hostfwd\"}' | socat -t 2 - UNIX-CONNECT:\$HOME/.skiff/clusters/${SKIFF_JOB_ID}/slirp-${inst}.sock")
         e2e_assert_contains "slirp4netns answered the listing on $node" "$list" '"entries"'
         if [[ "$list" == *8472* ]]; then e2e_fail "slirp4netns on $node forwards the overlay port: $list"; fi
         e2e_assert_eq "no overlay helper process on $node" "$(runtime_ssh_node "$ip" "pgrep -f '[p]laidctl overlay-socket' || echo none")" none

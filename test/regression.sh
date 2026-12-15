@@ -26,9 +26,10 @@ bash test/skiff-supervision-test.sh
 bash test/skiff-launcher-test.sh >/dev/null
 bash test/skiff-config-test.sh >/dev/null
 bash test/skiff-bubble-test.sh
+bash test/skiff-clusters-test.sh >/dev/null
 bash test/storage-manifest-test.sh
 if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
-    for suite in runtime-observer profile common teardown; do
+    for suite in runtime-observer profile common teardown cluster-folder; do
         bash "test/e2e/lib/${suite}-test.sh"
     done
 else

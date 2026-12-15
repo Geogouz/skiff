@@ -7,7 +7,7 @@
 #   E2E_LOGDIR    — directory for preserving failure diagnostics (set by run-all.sh)
 #
 # Optional variables:
-#   KUBECONFIG    — path to cluster kubeconfig (auto-detected if unset)
+#   KUBECONFIG    — path to cluster kubeconfig (if unset, the job's: see e2e_kubeconfig)
 #   E2E_POLL_INTERVAL — seconds between bounded-poll attempts (default: 2)
 #   E2E_KUBECTL   — kubectl binary path (default: kubectl)
 
@@ -143,21 +143,27 @@ e2e_subcase_run() {
 # ---------------------------------------------------------------------------
 E2E_KUBECTL="${E2E_KUBECTL:-kubectl}"
 
-if [ -z "${KUBECONFIG:-}" ]; then
-    if [ -f "/var/lib/skiff/kubeconfig" ]; then
-        export KUBECONFIG="/var/lib/skiff/kubeconfig"
-    elif [ -f "$HOME/.skiff/kubeconfig" ]; then
-        export KUBECONFIG="$HOME/.skiff/kubeconfig"
-    fi
+# Inside a bubble the cluster's kubeconfig is /var/lib/skiff/kubeconfig; on a host it is the
+# job's own (e2e_kubeconfig).
+if [ -z "${KUBECONFIG:-}" ] && [ -f /var/lib/skiff/kubeconfig ]; then
+    export KUBECONFIG=/var/lib/skiff/kubeconfig
 fi
+
+# e2e_kubeconfig: the cluster's kubeconfig: KUBECONFIG when it names a file, else the one the job
+# writes in its own folder on the shared home, clusters/<job ID> (the suite exports SKIFF_JOB_ID
+# for every job it starts or is given). The job writes it after this file was sourced, so it is
+# resolved at each call.
+e2e_kubeconfig() {
+    if [ -n "${KUBECONFIG:-}" ] && [ -f "$KUBECONFIG" ]; then
+        printf '%s\n' "$KUBECONFIG"
+    else
+        printf '%s\n' "$HOME/.skiff/clusters/${SKIFF_JOB_ID:-}/kubeconfig"
+    fi
+}
 
 e2e_kubectl() {
     if command -v "${E2E_KUBECTL:-kubectl}" >/dev/null 2>&1; then
-        # The job writes its credentials to the shared home after this file was
-        # sourced, so resolve the kubeconfig at call time.
-        local kubeconfig="${KUBECONFIG:-}"
-        [ -f "$kubeconfig" ] || kubeconfig="$HOME/.skiff/kubeconfig"
-        "${E2E_KUBECTL:-kubectl}" --kubeconfig "$kubeconfig" --request-timeout=10s "$@"
+        "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" --request-timeout=10s "$@"
     elif command -v k3s >/dev/null 2>&1; then
         k3s kubectl --request-timeout=10s "$@"
     elif command -v apptainer >/dev/null 2>&1; then

@@ -207,7 +207,7 @@ scratch_files() {
     runtime_bubble_exec "$NODE_A" "rm -f '${out}.sif' '${out}.log'
 nohup setsid bash -c 'set -a
 while IFS= read -r -d \"\" entry; do export \"\$entry\"; done < /proc/\$(pgrep -o -x skifflet)/environ
-apptainer build --force ${out}.sif docker-archive:///var/lib/skiff/images/skiff-e2e-fixture.tar' > '${out}.log' 2>&1 < /dev/null &
+apptainer build --force ${out}.sif docker-archive:///root/.skiff/images/skiff-e2e-fixture.tar' > '${out}.log' 2>&1 < /dev/null &
 echo started" > /dev/null
     while [ $samples -lt 600 ]; do
         sleep 0.2

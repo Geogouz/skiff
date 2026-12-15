@@ -172,6 +172,28 @@ SKIFF_IMAGE_CACHE="$SKIFF_STATE_DIR/.images"
 # another left. Like the state directory it is fixed.
 SKIFF_VOLUMES_DIR="$SKIFF_STATE_DIR/volumes"
 
+# Each cluster's own files live in a folder of its job below the state directory,
+# clusters/<job ID>: the admin kubeconfig, the CAs (tls/), the nodes' certificates and keys
+# (.certs/<node>/) and the API sockets of the nodes' slirp4netns (slirp-bubble<N>.sock). The
+# bubbles see it as /var/lib/skiff, so the clusters of one user never share them. Like the state
+# directory it is fixed: the job's start empties it, its end removes it, and nothing else of Skiff
+# does. A job whose end did not run (its node was lost) leaves it behind, until a job of the same
+# ID starts or the site's own clean-up removes it once Slurm no longer lists the job.
+SKIFF_CLUSTERS_DIR="$SKIFF_STATE_DIR/clusters"
+
+# skiff_cluster_dir JOB: the folder of job JOB's cluster, in SKIFF_CLUSTER_DIR. Fails, saying why,
+# when JOB is not a job ID (a number), so that no other path is ever emptied or removed.
+# SKIFF_CLUSTER_DIR is never exported: every script derives it from the job's ID, as the state
+# directory from the home, so that a value passed along cannot make a bubble and its supervisor
+# disagree.
+skiff_cluster_dir() {
+    if ! [[ "${1:-}" =~ ^[0-9]+$ ]]; then
+        echo "SKIFF_JOB_ID: \"${1:-}\" is not a job ID (a number)" >&2
+        return 1
+    fi
+    SKIFF_CLUSTER_DIR="$SKIFF_CLUSTERS_DIR/$1"
+}
+
 # What VXLAN adds to every packet of the pod network.
 SKIFF_VXLAN_OVERHEAD=50
 
@@ -1118,6 +1140,7 @@ skiff_config_print() {
         echo "  RDMA:             between the nodes that have an active InfiniBand port (SKIFF_RDMA=auto, SKIFF_RDMA_DEVICE=$SKIFF_RDMA_DEVICE)"
     fi
     echo "  Directories:      state $SKIFF_STATE_DIR (fixed, /root/.skiff in the cluster), scratch $SKIFF_TMP_DIR (node-local)"
+    [ -z "${SKIFF_CLUSTER_DIR:-}" ] || echo "  Cluster folder:   $SKIFF_CLUSTER_DIR (/var/lib/skiff in the cluster)"
     [ -z "${SKIFF_JOB_INSTANCE:-}" ] || echo "  Volume data:      $SKIFF_VOLUMES_DIR/$SKIFF_JOB_INSTANCE (claims of this job)"
 }
 
@@ -1264,6 +1287,10 @@ skiff_bubble() {
     # again here costs nothing and covers a bubble started by hand.
     skiff_config_validate || exit 1
     skiff_config_export
+    # The cluster's own folder (SKIFF_CLUSTERS_DIR), the bubble's /var/lib/skiff: that of the job
+    # skiff_cluster exported, which is the leader's in every component of a heterogeneous job. A
+    # bubble started by hand is job 0, as its volume directory is. Nothing is created yet.
+    skiff_cluster_dir "${SKIFF_JOB_ID:-0}" || exit 1
     # The host programs the script uses (the API and kubelet are published on the host
     # address through socat relays, without which the other nodes cannot reach this one) and
     # the scratch directory; skiff.slurm has checked them already, this covers a bubble
@@ -1294,7 +1321,9 @@ skiff_bubble() {
     SOCAT_PID_6443=""
     SOCAT_PID_10250=""
     SLIRP_PID=""
-    SLIRP_SOCK="$SKIFF_STATE_DIR/slirp-${NAME}.sock"
+    # The API socket of the node's slirp4netns, in the cluster's folder: besides the forwards set
+    # here, it serves plaidd's NodePorts for the cluster's whole life (SKIFF_SLIRP_API below).
+    SLIRP_SOCK="$SKIFF_CLUSTER_DIR/slirp-${NAME}.sock"
     # The overlay's UDP sockets are opened here, on the physical host, and handed to plaidd
     # inside the bubble through this socket. It is node-local (in the scratch directory; the
     # home directory is shared between nodes, where a socket would not work), and only its
@@ -1311,6 +1340,10 @@ skiff_bubble() {
     trap bubble_cleanup EXIT
 
     mkdir -p "$SKIFF_STATE_DIR"
+    # (made by the supervisor already; Apptainer needs the source of a bind, and a bubble started
+    # by hand has none)
+    mkdir -p "$SKIFF_CLUSTERS_DIR"
+    [ -d "$SKIFF_CLUSTER_DIR" ] || mkdir -m 700 "$SKIFF_CLUSTER_DIR"
     mkdir -p "$SKIFF_STATE_DIR/.apptainer/cache"
     mkdir -p "$SKIFF_APPTAINER_TMP"
     # What Apptainer unpacks and converts on this host (the bubble image here, below also
@@ -1366,7 +1399,7 @@ skiff_bubble() {
     	--writable-tmpfs \
     	--network=none \
     	--dns "$DNS_ADDR" \
-    	--bind "$SKIFF_STATE_DIR:/var/lib/skiff" \
+        --bind "$SKIFF_CLUSTER_DIR:/var/lib/skiff" \
         --bind "$SKIFF_STATE_DIR:/root/.skiff" \
         --bind "$SKIFF_STATE_DIR/.apptainer/cache:/root/.apptainer/cache" \
         --bind "$SKIFF_TMP_DIR:$SKIFF_TMP_DIR" \
@@ -1377,7 +1410,7 @@ skiff_bubble() {
         --env TMPDIR="$SKIFF_APPTAINER_TMP" \
     	--env HOST_IP="$HOST_IP_DETECTED" \
     	--env SKIFF_OVERLAY_HANDOFF="$OVERLAY_HANDOFF" \
-    	--env SKIFF_SLIRP_API="/root/.skiff/slirp-${NAME}.sock" \
+        --env SKIFF_SLIRP_API="/var/lib/skiff/slirp-${NAME}.sock" \
     	--env PLAID_UPLINK=tap0 \
     	--env PLAID_UPLINK_ADDRESS="$NS_ADDR" \
     	--env SKIFF_ROLE="$SKIFF_ROLE" \
@@ -1600,24 +1633,26 @@ _skiff_record_job_exit() {
     mv -f "$tmp" "$SKIFF_JOB_RESULTS_DIR/${SKIFF_JOB_ID:-unknown}.exit"
 }
 
-# _skiff_one_cluster: one Skiff cluster per user, whichever launcher started it: another Slurm
-# job of the user's (where there is Slurm) or a running cluster of skiff.sh start refuses this one.
-# (The components of a heterogeneous job are listed as JOB+0, JOB+1, ...: they are this job.)
+# _skiff_one_cluster: one cluster per job ID. A cluster's own files are in its job's folder
+# (skiff_cluster_dir) and its nodes are its own, so the user's other clusters, Slurm jobs or one
+# of skiff.sh start, do not refuse this one (skiff.sh start keeps one cluster of its own at a time
+# by its record: see skiff_start). Refused is a second supervisor of this job's ID while the first
+# lives: the job's lease renewed within SKIFF_LEASE_EXPIRY seconds and not saying stop.
+# skiff.slurm asks before it writes its own lease (skiff_launch_checked); skiff.sh run has written
+# its own already, and its record makes it the only cluster of its launcher.
 _skiff_one_cluster() {
-    local active
-    if command -v squeue >/dev/null 2>&1; then
-        active=$(squeue -u "${USER:-$(id -un)}" --name=skiff-cluster --noheader -o "%i" 2>/dev/null | awk -v self="${SKIFF_JOB_ID:-}" '$1 != self && index($1, self "+") != 1' || true)
-        if [ -n "$active" ]; then
-            echo "ERROR: Another Skiff cluster job is already running (Job IDs: $active)." >&2
-            echo "Only one active Skiff cluster job is allowed. Cancel it with 'scancel <job>' first." >&2
-            return 1
-        fi
-    fi
-    if skiff_launcher_running && [ "$SKIFF_RUNNING_JOB" != "${SKIFF_JOB_ID:-}" ]; then
-        echo "ERROR: Another Skiff cluster is already running (job $SKIFF_RUNNING_JOB, started with skiff.sh start on $SKIFF_RUNNING_HOST)." >&2
-        echo "Only one active Skiff cluster is allowed. Stop it with 'skiff.sh stop' first." >&2
-        return 1
-    fi
+    local lease="$SKIFF_LAUNCHER_DIR/${SKIFF_JOB_ID:-}.lease" value stamp age
+    if [ "${SKIFF_LEASE:-}" = "$lease" ]; then return 0; fi
+    value=$(cat "$lease" 2>/dev/null || true)
+    # (read again once: a reader can meet the file between its truncation and its write)
+    if [ -z "$value" ] && [ -e "$lease" ]; then sleep 0.2; value=$(cat "$lease" 2>/dev/null || true); fi
+    stamp=${value##* }
+    if ! [[ "$stamp" =~ ^[0-9]+$ ]] || [ "${value%% *}" = stop ]; then return 0; fi
+    age=$(( $(date +%s) - stamp ))
+    if [ "$age" -ge "$SKIFF_LEASE_EXPIRY" ]; then return 0; fi
+    echo "ERROR: a cluster of job $SKIFF_JOB_ID is already running: its lease $lease was renewed $age s ago." >&2
+    echo "A job has one cluster, in its folder $SKIFF_CLUSTER_DIR; nothing was started." >&2
+    return 1
 }
 
 _skiff_cluster_term() {
@@ -1700,7 +1735,9 @@ _skiff_cluster_cleanup() {
         skiff_launch_run "${SKIFF_NODES[$i]}" 15 bash -c 'source "$1"; shift; _skiff_sweep_bubble "$@"' _ "$SKIFF_SCRIPT" "$SKIFF_LAUNCHER_DIR" "${SKIFF_JOB_ID:-unknown}" "$((i + 1))" 2>/dev/null || status=$?
         [ "$status" -ne 137 ] || echo "WARNING: the last sweep on ${SKIFF_NODES[$i]} did not end within 15 s: its bubble's instance (bubble$((i + 1))) may still be running there" >&2
     done
-    rm -rf "$SKIFF_STATE_DIR/kubeconfig" "$SKIFF_STATE_DIR/tls" "$SKIFF_STATE_DIR/.certs" "$SKIFF_STATE_DIR"/slirp-*.sock 2>/dev/null || true
+    # The cluster's folder goes with its bubbles and their API server. (No ${VAR:?} here: its
+    # failure would end this trap before the job's exit status and the launcher's end below.)
+    [ -z "${SKIFF_CLUSTER_DIR:-}" ] || rm -rf -- "$SKIFF_CLUSTER_DIR" 2>/dev/null || true
     wait 2>/dev/null || true
     echo "Cluster cleanup complete."
     if [ -f "$SKIFF_JOB_RESULTS_DIR/${SKIFF_JOB_ID:-unknown}.cause" ]; then
@@ -1738,6 +1775,8 @@ skiff_cluster() {
         echo "The job has no nodes (skiff.slurm must be run via sbatch/srun)." >&2
         exit 1
     fi
+    # The cluster's own folder, named by the job (both launchers give it a number).
+    skiff_cluster_dir "${SKIFF_JOB_ID:-}" || { echo "ERROR: the job has no ID that names its folder; nothing was started." >&2; exit 1; }
 
     # The controller's address, on the network SKIFF_NETWORK chooses (the workers find their own
     # address on the route to it, so this chooses the network for all). Only the line of the probe
@@ -1794,13 +1833,9 @@ skiff_cluster() {
         exit 1
     fi
 
-    # --- Single-cluster contract: one Skiff cluster per user ---
+    # --- One cluster per job ID ---
     _skiff_one_cluster || exit 1
     skiff_launch_checked
-
-    # Safe cleanup of old cluster credentials (only after verifying no active cluster)
-    echo "Preparing ~/.skiff for cluster startup..."
-    rm -rf "$SKIFF_STATE_DIR/kubeconfig" "$SKIFF_STATE_DIR/tls" "$SKIFF_STATE_DIR/.certs" "$SKIFF_STATE_DIR"/slirp-*.sock
 
     # The images the bubbles run: the SIFs of the mode, each node its architecture's
     # (skiff_image_files), made from their archives when missing or older than the archive
@@ -1836,6 +1871,17 @@ skiff_cluster() {
         exit 1
     fi
 
+    # The cluster's own folder, which its bubbles see as /var/lib/skiff. What a job of the same ID
+    # left there goes first (Slurm reuses job IDs, and a job whose node was lost runs no end), so
+    # that only this cluster's controller can satisfy the wait for its credentials below. Mode 700:
+    # it holds the cluster's admin credentials. The clean-up removes it at the job's end.
+    echo "Preparing the cluster's folder $SKIFF_CLUSTER_DIR..."
+    rm -rf -- "${SKIFF_CLUSTER_DIR:?}" 2>/dev/null || true
+    if ! mkdir -p "$SKIFF_CLUSTERS_DIR" || ! mkdir -m 700 "$SKIFF_CLUSTER_DIR"; then
+        echo "ERROR: cannot create the cluster's folder $SKIFF_CLUSTER_DIR; nothing was started." >&2
+        exit 1
+    fi
+
     SKIFF_BG_PIDS=()
     SKIFF_BG_NODES=()
     SKIFF_EXIT_CODE=0
@@ -1854,12 +1900,12 @@ skiff_cluster() {
     SKIFF_BG_PIDS+=($!)
     SKIFF_BG_NODES+=("$controller_node")
 
-    # Wait for Controller initialization (kubeconfig & server-ca)
+    # Wait for Controller initialization (its kubeconfig & server-ca, in the cluster's folder)
     echo "Waiting for Controller initialization..."
     # (The startup waits here and in the entrypoint are fixed too: they only bound a start that
     # does not happen, and a start that needs longer is a node that is not working.)
     max_wait=300
-    while [ ! -f "$SKIFF_STATE_DIR/kubeconfig" ] || [ ! -f "$SKIFF_STATE_DIR/tls/server-ca.crt" ]; do
+    while [ ! -f "$SKIFF_CLUSTER_DIR/kubeconfig" ] || [ ! -f "$SKIFF_CLUSTER_DIR/tls/server-ca.crt" ]; do
         kill -0 "${SKIFF_BG_PIDS[0]}" 2>/dev/null || _skiff_cluster_bubble_ended "${SKIFF_BG_PIDS[0]}"
         if [ $wait_time -ge $max_wait ]; then
             echo "ERROR: Controller failed to initialize within ${max_wait} seconds." >&2
@@ -1889,7 +1935,7 @@ skiff_cluster() {
     # Active supervision of all the bubbles' processes
     echo "Cluster nodes started. Supervising the bubbles..."
     echo "Connect from the login node with:"
-    echo "  export KUBECONFIG=$SKIFF_STATE_DIR/kubeconfig"
+    echo "  export KUBECONFIG=$SKIFF_CLUSTER_DIR/kubeconfig"
     if [ -d "$SKIFF_TOOLS_ROOT" ]; then
         echo "  export PATH=$SKIFF_TOOLS_ROOT/\$(uname -m)/bin:\$PATH     # kubectl is the one taken out of the Skiff image for that host's architecture"
     fi
@@ -2161,7 +2207,7 @@ skiff_start() {
             [ -n "$SKIFF_RUNNING_CHECKED" ] || echo "It is still checking its nodes after 300 s: follow its output."
             echo "Its output: $output"
             echo "When it is ready (the output says so), connect with:"
-            echo "  export KUBECONFIG=$SKIFF_STATE_DIR/kubeconfig"
+            echo "  export KUBECONFIG=$SKIFF_CLUSTERS_DIR/$id/kubeconfig"
             if [ -d "$SKIFF_TOOLS_ROOT" ]; then
                 echo "  export PATH=$SKIFF_TOOLS_ROOT/\$(uname -m)/bin:\$PATH"
             fi
@@ -2223,7 +2269,7 @@ skiff_status() {
             echo "  supervisor: PID $SKIFF_RUNNING_PID on $SKIFF_RUNNING_HOST"
             echo "  nodes:      $SKIFF_RUNNING_NODES"
             echo "  output:     $SKIFF_RUNNING_OUTPUT"
-            echo "  connect:    export KUBECONFIG=$SKIFF_STATE_DIR/kubeconfig"
+            echo "  connect:    export KUBECONFIG=$SKIFF_CLUSTERS_DIR/$SKIFF_RUNNING_JOB/kubeconfig"
             ;;
         1) echo "No Skiff cluster of skiff.sh start is running." ;;
         2) echo "Skiff cluster job $SKIFF_RUNNING_JOB: its supervisor (PID $SKIFF_RUNNING_PID on $SKIFF_RUNNING_HOST) is gone; 'skiff.sh stop' removes its record." ;;

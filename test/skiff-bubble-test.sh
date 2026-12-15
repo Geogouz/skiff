@@ -192,9 +192,13 @@ grep -Eq -- "--env SKIFF_JOB_INSTANCE=0-[0-9a-f]{8} " "$FAKE_DIR/instance-run" |
 for variable in APPTAINER_TMPDIR SINGULARITY_TMPDIR TMPDIR; do
     grep -q -- "--env $variable=$SKIFF_TMP_DIR/.apptainer/tmp " "$FAKE_DIR/instance-run" || fail "$variable is not below the scratch directory"
 done
+# The bubble's /var/lib/skiff is its job's own folder below the state directory (job 0, for a bubble
+# started by hand), where slirp4netns's API socket is too; the state directory is /root/.skiff.
+grep -q -- "--bind $HOME/.skiff/clusters/0:/var/lib/skiff " "$FAKE_DIR/instance-run" || fail "the job's own folder is not bound as /var/lib/skiff"
 grep -q -- "--bind $HOME/.skiff:/root/.skiff " "$FAKE_DIR/instance-run" || fail "the state directory is not bound as /root/.skiff"
 if grep -q "/tmp/.skiff" "$FAKE_DIR/instance-run" "$FAKE_DIR/helper-args"; then fail "the default scratch directory is still used"; fi
-grep -q -- "--env SKIFF_SLIRP_API=/root/.skiff/slirp-bubble1.sock" "$FAKE_DIR/instance-run" || fail "the bubble was not told slirp4netns's API socket"
+grep -q -- "--env SKIFF_SLIRP_API=/var/lib/skiff/slirp-bubble1.sock" "$FAKE_DIR/instance-run" || fail "the bubble was not told slirp4netns's API socket"
+grep -q -- "--api-socket $HOME/.skiff/clusters/0/slirp-bubble1.sock " "$FAKE_DIR/args" || { cat "$FAKE_DIR/args" >&2; fail "slirp4netns's API socket is not in the job's folder"; }
 
 # The memory of the node the bubble is told it has (SKIFF_NODE_MEMORY, which Skifflet advertises):
 # without Slurm, no amount (the machine's, or the cgroup's); in a Slurm job, what the job says,
@@ -259,10 +263,12 @@ released
 [ "$(wc -l < "$FAKE_DIR/drain-requests" 2>/dev/null | tr -d ' ')" = 1 ] || fail "the bubble did not ask its entrypoint to stop gracefully"
 grep -q 'Stopping the pods of bubble bubble1' "$LOG" || fail "the graceful stop is not in the log"
 [ ! -e "$SKIFF_TMP_DIR/overlay.sock" ] || fail "the handoff socket was left behind"
-[ ! -e "$HOME/.skiff/slirp-bubble1.sock" ] || fail "the API socket was left behind"
+[ ! -e "$HOME/.skiff/clusters/0/slirp-bubble1.sock" ] || fail "the API socket was left behind"
 
-run_bubble controller SKIFF_JOB_INSTANCE=4711-0123abcd
+# A bubble of a job: the job's volume directory name and its folder, both named by its ID.
+run_bubble controller SKIFF_JOB_ID=4711 SKIFF_JOB_INSTANCE=4711-0123abcd
 grep -q -- "--env SKIFF_JOB_INSTANCE=4711-0123abcd " "$FAKE_DIR/instance-run" || fail "the job instance name that skiff.slurm made was not passed on"
+grep -q -- "--bind $HOME/.skiff/clusters/4711:/var/lib/skiff " "$FAKE_DIR/instance-run" || fail "the folder of job 4711 is not bound as /var/lib/skiff"
 kill -TERM "$BUBBLE_PID"; wait_exit; released
 # Stopping its instance, the bubble says nothing of what Apptainer answers (its usage text, when
 # the instance is gone already).
@@ -355,5 +361,14 @@ wait_exit
 [ "$EXIT_RC" -eq 1 ] || fail "an unusable scratch directory: exit $EXIT_RC, expected 1"
 grep -q "SKIFF_TMP_DIR ($test_dir/a-file/scratch) cannot be created or written" "$LOG" || fail "no reason given for the scratch directory"
 [ ! -e "$FAKE_DIR/pid" ] && [ ! -e "$FAKE_DIR/helper-args" ] && [ ! -e "$FAKE_DIR/instance-run" ] || { ls -la "$FAKE_DIR" >&2; fail "something was started before the scratch directory was checked"; }
+
+# A job ID that is not a number names no folder: the bubble stops before anything starts, and
+# creates nothing.
+run_bubble controller SKIFF_JOB_ID=12x
+wait_exit
+[ "$EXIT_RC" -eq 1 ] || fail "a job ID that is not a number: exit $EXIT_RC, expected 1"
+grep -q 'SKIFF_JOB_ID: "12x" is not a job ID' "$LOG" || fail "no reason given for a job ID that is not a number"
+[ ! -e "$FAKE_DIR/pid" ] && [ ! -e "$FAKE_DIR/helper-args" ] && [ ! -e "$FAKE_DIR/instance-run" ] && [ ! -e "$HOME/.skiff/clusters/12x" ] \
+    || { ls -la "$FAKE_DIR" "$HOME/.skiff/clusters" >&2; fail "something was started or created for a job ID that is not a number"; }
 
 echo "skiff-bubble-test: ok"

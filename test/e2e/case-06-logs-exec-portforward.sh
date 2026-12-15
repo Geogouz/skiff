@@ -48,7 +48,7 @@ TAIL_LINES=$(echo "$TAIL" | wc -l | tr -d ' ')
 e2e_assert_eq "tail 2 lines" "$TAIL_LINES" "2"
 
 # Streams run without e2e_kubectl's request timeout (10 s), which would end them by itself.
-kubectl_stream() { "${E2E_KUBECTL:-kubectl}" --kubeconfig "${KUBECONFIG:-$HOME/.skiff/kubeconfig}" "$@"; }
+kubectl_stream() { "${E2E_KUBECTL:-kubectl}" --kubeconfig "$(e2e_kubeconfig)" "$@"; }
 
 TMP_LOG=$(mktemp)
 e2e_cleanup_register "rm -f $TMP_LOG"

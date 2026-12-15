@@ -126,10 +126,12 @@ sbatch --nodes=2 skiff.slurm
 After startup creates the cluster credentials (the job's output says when, and how to connect), configure and use `kubectl`, the one in `~/.skiff/tools/<machine>/bin` for the host you are on (Kubernetes 1.36, the cluster's version): run it by its path or put the directory first in your `PATH`:
 
 ```bash
-export KUBECONFIG=${HOME}/.skiff/kubeconfig
+export KUBECONFIG=${HOME}/.skiff/clusters/<job ID>/kubeconfig
 export PATH=${HOME}/.skiff/tools/$(uname -m)/bin:${PATH}
 kubectl get nodes
 ```
+
+Each cluster keeps its kubeconfig in a folder of its own job, and the job's output prints that first line with the job's ID, ready to copy.
 
 The programs `skiff.sh download` takes out of the image come first in `PATH`, also when the site provides its own, and the check says which system program each one replaces. To use the system's programs instead, remove `~/.skiff/tools/$(uname -m)` after the download (this matters for Apptainer on Ubuntu 24.04 and later: the system package comes with the AppArmor profile that lets it create user namespaces, a copy in your home does not).
 
@@ -160,7 +162,7 @@ They must share your home (where `~/.skiff` is, at the same path), and reach one
 
 The cluster has one node per machine (with no hosts, this one) and **assumes the machines are yours alone**, as a Slurm job's nodes are the job's: each node advertises all its machine's CPUs and memory (less where the site limits your processes with a cgroup: then that limit) and all its NVIDIA GPUs, and the fixed ports (TCP 6443 and 10250, UDP 8472) must be free, which the check says when they are not. Nothing keeps other users' processes away from the cluster's or the pods from theirs. The API server, the kubelet's port and the node ports of NodePort Services listen on the machines' addresses, for everyone who can reach them (the API and the kubelet need the cluster's credentials); a machine cannot reach its own node ports (see [plaid/README.md](plaid/README.md)), only the other machines'.
 
-It runs until it is stopped, with no time limit, or until something fails: as with a Slurm job, a bubble or a daemon that ends takes the cluster with it, and the cause is recorded ([When a job ends unexpectedly](#when-a-job-ends-unexpectedly)). If its supervisor (the process `start` left in the background) is killed, or its machine is lost, the cluster notices within a minute, stops its pods and ends; `status` then says the supervisor is gone, and the next `start` clears what it left. There is one cluster per user, whichever way it was started: a running Slurm job of yours refuses `start`, and a running cluster of `start` refuses a Slurm job (they share `~/.skiff`).
+It runs until it is stopped, with no time limit, or until something fails: as with a Slurm job, a bubble or a daemon that ends takes the cluster with it, and the cause is recorded ([When a job ends unexpectedly](#when-a-job-ends-unexpectedly)). If its supervisor (the process `start` left in the background) is killed, or its machine is lost, the cluster notices within a minute, stops its pods and ends; `status` then says the supervisor is gone, and the next `start` clears what it left. One cluster of `start` runs at a time (`status` and `stop` name it), and Slurm jobs of yours neither refuse it nor are refused by it, since each cluster has a folder of its own, `~/.skiff/clusters/<job ID>/`.
 
 **Logging out.** Some sites stop every process of a user who logs out (systemd-logind's `KillUserProcesses`): the cluster goes with them, and `start` warns when the machine is set up so; stay logged in while you need the cluster, or ask the administrator to exclude you (`KillExcludeUsers`). Sites that stop long-running processes on their login machines stop the cluster as well: start it where long-running work is allowed.
 
@@ -221,7 +223,7 @@ On nodes with an active InfiniBand port (Mellanox/NVIDIA ConnectX-4 or later, na
 
 Skiff uses two locations, and nothing else on the host:
 
-- **`~/.skiff`** on the shared home is fixed, not a setting: the credentials (`kubeconfig`), images, caches and volume data every node must find at the same place, the record of why each job ended (`job-results/`) and, without Slurm, the running cluster's record and its supervisor's heartbeat (`launcher/`). The bubbles run as root, so inside the cluster it is **`/root/.skiff`**; use that spelling in a `hostPath` or PersistentVolume (`~/.skiff/data` on the host is `/root/.skiff/data` for a pod).
+- **`~/.skiff`** on the shared home is fixed, not a setting. It holds the images, caches and volume data every node must find at the same place, each cluster's own folder `clusters/<job ID>/`, the record of why each job ended (`job-results/`) and, without Slurm, the running cluster's record and its supervisor's heartbeat (`launcher/`). A cluster's folder holds its kubeconfig, its CAs (`tls/`), its nodes' certificates and keys (`.certs/`) and the API sockets of its nodes' slirp4netns, and its bubbles see it as `/var/lib/skiff`. The job's start empties it and its end removes it. The bubbles run as root, so inside the cluster it is **`/root/.skiff`**; use that spelling in a `hostPath` or PersistentVolume (`~/.skiff/data` on the host is `/root/.skiff/data` for a pod).
 - **`SKIFF_TMP_DIR`** (default `/tmp/.skiff.<uid>`, your own: the node's `/tmp` outlives jobs, and a directory made by one user would refuse the next) is the node's scratch directory: pod runtime state, and where Apptainer unpacks and converts images. It must be node-local (it holds sockets and unpacked images, so a shared filesystem is refused), writable, and have room for the images you run: set it when `/tmp` is small or a RAM disk. It is checked on every node before anything starts, it is disposable, and the bubbles see it at the same path.
 
 To keep the data on other storage (a project filesystem instead of a small home), make `~/.skiff` a symlink to a directory that every node sees at the same path: the whole suite was run that way. A symlink inside `~/.skiff` would dangle in the bubble, which sees only what is bound into it.
@@ -421,11 +423,11 @@ This builds the bubble image, uploads and converts it to an Apptainer SIF image,
 ```bash
 cd ~/skiff/scripts
 SKIFF_DEV=1 sbatch --nodes=2 skiff.slurm
-export KUBECONFIG=${HOME}/.skiff/kubeconfig
+export KUBECONFIG=${HOME}/.skiff/clusters/<job ID>/kubeconfig
 kubectl get nodes
 ```
 
-Put the tools first in `PATH` for `kubectl` (`export PATH=$HOME/.skiff/tools/$(uname -m)/bin:$PATH`) and wait for startup to create the credentials before using it. Development jobs run the uploaded image (`~/.skiff/images/skiff.tar`, converted to `skiff.sif`) with `SKIFF_DEV=1`; without it, a job runs the release image of the version in `VERSION`, which `skiff.sh download` fetches.
+The job ID is the number that `sbatch` printed, and the job's output prints the `KUBECONFIG` line ready to copy. Put the tools first in `PATH` for `kubectl` (`export PATH=$HOME/.skiff/tools/$(uname -m)/bin:$PATH`) and wait for startup to create the credentials before using it. Development jobs run the uploaded image (`~/.skiff/images/skiff.tar`, converted to `skiff.sif`) with `SKIFF_DEV=1`; without it, a job runs the release image of the version in `VERSION`, which `skiff.sh download` fetches.
 
 See [test/README.md](test/README.md) for the testing overview, fixture setup and manual test commands.
 
