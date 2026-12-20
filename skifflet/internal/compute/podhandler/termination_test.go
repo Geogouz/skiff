@@ -91,6 +91,34 @@ func TestTerminationMessage(t *testing.T) {
 	}
 }
 
+// A failed container's log falls back as the kubelet keeps it: the last fallbackLogBytes bytes of
+// its last fallbackLogLines lines, so a long tail keeps its end, where the error is.
+func TestTerminationMessage_TheFallbackKeepsTheEndOfTheLog(t *testing.T) {
+	fallback := corev1.Container{Name: "app", TerminationMessagePath: "/dev/termination-log", TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError}
+	var long strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&long, "2026-10-11T10:00:%02d.000000000Z stdout F line %02d %s\n", i, i, strings.Repeat("y", 100))
+	}
+	long.WriteString("2026-10-11T10:01:00.000000000Z stderr F RuntimeError: the reason\n")
+	got := exitWith(t, fallback, 1, "", long.String()).State.Terminated.Message
+	if len(got) != fallbackLogBytes || !strings.HasSuffix(got, "RuntimeError: the reason\n") {
+		end := got
+		if len(end) > 60 {
+			end = end[len(end)-60:]
+		}
+		t.Fatalf("41 lines of about 4.4 KB keep their last %d bytes and the error, got %d bytes ending %q", fallbackLogBytes, len(got), end)
+	}
+
+	var many strings.Builder
+	for i := 0; i < 100; i++ {
+		fmt.Fprintf(&many, "2026-10-11T10:00:00.%09dZ stdout F n%02d\n", i, i)
+	}
+	got = exitWith(t, fallback, 1, "", many.String()).State.Terminated.Message
+	if !strings.HasPrefix(got, "n20\n") || !strings.HasSuffix(got, "n99\n") || strings.Count(got, "\n") != fallbackLogLines {
+		t.Fatalf("100 short lines keep their last %d, got %q", fallbackLogLines, got)
+	}
+}
+
 func TestStopSignalOf(t *testing.T) {
 	usr1 := corev1.Signal("SIGUSR1")
 	withSignal := &corev1.Container{Lifecycle: &corev1.Lifecycle{StopSignal: &usr1}}

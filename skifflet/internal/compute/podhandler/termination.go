@@ -58,8 +58,8 @@ func stopSignalOf(container *corev1.Container, imageSignal string) (syscall.Sign
 // The termination message of a container, as the kubelet reads it: what the container wrote
 // to the file at its terminationMessagePath (at most maxTerminationMessage bytes) becomes the
 // message of its terminated state; with the policy FallbackToLogsOnError, a container that
-// failed and wrote nothing there gets the end of its log instead (at most fallbackLogLines
-// lines and fallbackLogBytes bytes).
+// failed and wrote nothing there gets the end of its log instead, the last fallbackLogBytes
+// bytes of its last fallbackLogLines lines.
 //
 // The file is one of the attempt's, bound at the path. Apptainer cannot bind a file below
 // /dev of a container that has a /dev of its own (--contain): "destination doesn't exist in
@@ -112,13 +112,20 @@ func (a *Attempt) terminationMessage(exitCode int) string {
 	return message
 }
 
-// logTail is the end of an attempt's log, its content without the records' framing.
+// logTail is the end of an attempt's log, its content without the records' framing. The kubelet
+// reads the last fallbackLogLines lines into a ring buffer of fallbackLogBytes, so a longer tail
+// keeps its end, where a failure's error is, and so does this; a limit on the read would keep
+// the start of those lines instead.
 func logTail(path string) string {
-	lines, limit := int64(fallbackLogLines), int64(fallbackLogBytes)
-	opts := &logs.LogOptions{TailLines: &lines, LimitBytes: &limit}
+	lines := int64(fallbackLogLines)
+	opts := &logs.LogOptions{TailLines: &lines}
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = logs.ReadLogs(ctx, path, "", opts, attemptRuntime{}, &out, &out)
-	return out.String()
+	tail := out.Bytes()
+	if len(tail) > fallbackLogBytes {
+		tail = tail[len(tail)-fallbackLogBytes:]
+	}
+	return string(tail)
 }
