@@ -188,3 +188,32 @@ func TestPodStatus_TerminalPhaseIsFinal(t *testing.T) {
 		}
 	}
 }
+
+// A pod that failed because a container failed keeps no message of its own, as with the kubelet, so that a
+// controller such as Argo, which prefers a pod's message, reads each failed container's own termination message.
+func TestPodStatus_AFailedContainerLeavesThePodsMessageToItsContainers(t *testing.T) {
+	routeLost := "urllib.error.URLError: <urlopen error [Errno 113] No route to host>"
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers:    []corev1.Container{{Name: "main"}, {Name: "wait"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "main", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Message: routeLost}}},
+				{Name: "wait", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
+			},
+		},
+	}
+
+	UpdateStatusFromRuntime(pod)
+
+	if pod.Status.Phase != corev1.PodFailed || pod.Status.Reason != "ContainerFailed" || pod.Status.Message != "" {
+		t.Fatalf("phase %s reason %q message %q, want Failed, ContainerFailed and no message of the pod's own",
+			pod.Status.Phase, pod.Status.Reason, pod.Status.Message)
+	}
+	if got := pod.Status.ContainerStatuses[0].State.Terminated.Message; got != routeLost {
+		t.Fatalf("the failed container's message is %q, want %q", got, routeLost)
+	}
+}

@@ -144,7 +144,9 @@ func UpdateStatusFromRuntime(pod *corev1.Pod) {
 			change: func(status *corev1.PodStatus) {
 				status.Phase = corev1.PodFailed
 				status.Reason = "ContainerFailed"
-				status.Message = fmt.Sprintf("Failed containers: %s", state.ListFailedJobs())
+				// As with the kubelet, the pod keeps no message of its own, so that a controller such as Argo,
+				// which prefers a pod's message, reads each failed container's own termination message.
+				status.Message = ""
 
 				setTerminationConditions(pod)
 			},
