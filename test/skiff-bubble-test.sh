@@ -269,6 +269,18 @@ grep -q 'Stopping the pods of bubble bubble1' "$LOG" || fail "the graceful stop 
 run_bubble controller SKIFF_JOB_ID=4711 SKIFF_JOB_INSTANCE=4711-0123abcd
 grep -q -- "--env SKIFF_JOB_INSTANCE=4711-0123abcd " "$FAKE_DIR/instance-run" || fail "the job instance name that skiff.slurm made was not passed on"
 grep -q -- "--bind $HOME/.skiff/clusters/4711:/var/lib/skiff " "$FAKE_DIR/instance-run" || fail "the folder of job 4711 is not bound as /var/lib/skiff"
+! grep -q -- ":/root/.skiff/volumes/" "$FAKE_DIR/instance-run" || fail "a job that keeps its claims on the shared home was given a node-local volume directory"
+kill -TERM "$BUBBLE_PID"; wait_exit; released
+
+# A job that keeps its claims on the node's own disk: that directory is bound right after the
+# state directory, over the job's volume directory, which is made on the shared home as the
+# mount point.
+run_bubble controller SKIFF_JOB_ID=4711 SKIFF_JOB_INSTANCE=4711-0123abcd SKIFF_LOCAL_VOLUMES_DIR="$test_dir/disk/volumes"
+grep -q 'started successfully' "$LOG" || fail "the bubble with a node-local volume directory did not start"
+grep -q -- "--bind $HOME/.skiff:/root/.skiff --bind $test_dir/disk/volumes:/root/.skiff/volumes/4711-0123abcd " "$FAKE_DIR/instance-run" ||
+    { cat "$FAKE_DIR/instance-run" >&2; fail "the node's own volume directory is not bound over the job's, right after the state directory"; }
+[ -d "$HOME/.skiff/volumes/4711-0123abcd" ] || fail "the mount point below the shared home's volumes was not made"
+[ -d "$test_dir/disk/volumes" ] || fail "the node's own volume directory was not made"
 kill -TERM "$BUBBLE_PID"; wait_exit; released
 # Stopping its instance, the bubble says nothing of what Apptainer answers (its usage text, when
 # the instance is gone already).

@@ -113,6 +113,19 @@ check "the root as scratch directory" 1 'SKIFF_TMP_DIR.*plain directory path' 2 
 check "scratch directory inside the state directory" 1 'must not contain each other' 2 -- HOME=/home/u SKIFF_TMP_DIR=/home/u/.skiff/tmp
 check "state directory inside the scratch directory" 1 'must not contain each other' 2 -- HOME=/home/u SKIFF_TMP_DIR=/home
 check "a scratch directory beside the state directory" 0 "" 2 -- HOME=/home/u SKIFF_TMP_DIR=/home/u/.skiff-scratch
+# The claims of a job of one node on the node's own disk
+check "a node's own volume directory for a job of one node" 0 "" 1 -- SKIFF_LOCAL_VOLUMES_DIR=/mnt/local/volumes
+check "and where no count of nodes is given" 0 "" 0 -- SKIFF_LOCAL_VOLUMES_DIR=/mnt/local/volumes
+check "a node's own volume directory for a job of two nodes" 1 'SKIFF_LOCAL_VOLUMES_DIR is set for a job of 2 nodes.*one node only' 2 -- SKIFF_LOCAL_VOLUMES_DIR=/mnt/local/volumes
+check "relative local volume directory" 1 'SKIFF_LOCAL_VOLUMES_DIR.*absolute path' 1 -- SKIFF_LOCAL_VOLUMES_DIR=local/volumes
+check "local volume directory with spaces" 1 'SKIFF_LOCAL_VOLUMES_DIR.*absolute path' 1 -- 'SKIFF_LOCAL_VOLUMES_DIR=/mnt/my volumes'
+check "local volume directory with a colon" 1 "SKIFF_LOCAL_VOLUMES_DIR.*colon or a comma" 1 -- SKIFF_LOCAL_VOLUMES_DIR=/mnt/a:b
+check "local volume directory with a comma" 1 "SKIFF_LOCAL_VOLUMES_DIR.*colon or a comma" 1 -- SKIFF_LOCAL_VOLUMES_DIR=/mnt/a,b
+check "local volume directory with a .. part" 1 'SKIFF_LOCAL_VOLUMES_DIR.*plain directory path' 1 -- SKIFF_LOCAL_VOLUMES_DIR=/mnt/../etc
+check "local volume directory with a trailing slash" 1 'SKIFF_LOCAL_VOLUMES_DIR.*plain directory path' 1 -- SKIFF_LOCAL_VOLUMES_DIR=/mnt/local/
+check "the root as local volume directory" 1 'SKIFF_LOCAL_VOLUMES_DIR.*plain directory path' 1 -- SKIFF_LOCAL_VOLUMES_DIR=/
+check "local volume directory inside the state directory" 1 'SKIFF_LOCAL_VOLUMES_DIR.*must not contain each other' 1 -- HOME=/home/u SKIFF_LOCAL_VOLUMES_DIR=/home/u/.skiff/volumes/x
+check "state directory inside the local volume directory" 1 'SKIFF_LOCAL_VOLUMES_DIR.*must not contain each other' 1 -- HOME=/home/u SKIFF_LOCAL_VOLUMES_DIR=/home
 check "every problem is reported at once" 1 '4 invalid setting' 2 -- SKIFF_POD_CIDR=nope SKIFF_CLUSTER_DNS=nope SKIFF_POD_MTU=nope SKIFF_CLUSTER_DOMAIN=NOPE
 
 # --- derived values: one derivation ---------------------------------------------------
@@ -128,6 +141,7 @@ expect "what is below it follows" "$(derived SKIFF_APPTAINER_TMP SKIFF_TMP_DIR=/
 expect "the state directory is the home's ~/.skiff" "$(derived SKIFF_STATE_DIR HOME=/home/u)" /home/u/.skiff
 expect "and cannot be overridden" "$(derived SKIFF_STATE_DIR HOME=/home/u SKIFF_STATE_DIR=/elsewhere)" /home/u/.skiff
 expect "the volumes are below the state directory" "$(derived SKIFF_VOLUMES_DIR HOME=/home/u)" /home/u/.skiff/volumes
+expect "and no node's own disk holds them unless one is set" "$(derived SKIFF_LOCAL_VOLUMES_DIR)" ""
 expect "so are the clusters' own folders" "$(derived SKIFF_CLUSTERS_DIR HOME=/home/u)" /home/u/.skiff/clusters
 expect "and they cannot be put elsewhere" "$(derived SKIFF_CLUSTERS_DIR HOME=/home/u SKIFF_CLUSTERS_DIR=/elsewhere)" /home/u/.skiff/clusters
 cluster_dir() { env -i PATH="$PATH" HOME=/home/u bash -c 'source "$1"; skiff_cluster_dir "$2" && echo "$SKIFF_CLUSTER_DIR"' _ "$repo_dir/scripts/skiff.sh" "$1" 2>&1; }
@@ -324,6 +338,31 @@ mkdir -p "$checkhome/.skiff/images"
 out=$(node_check "$GOOD" "$nodedir/scratch"); status=$?
 expect "a node that has everything, and nothing to report" "$status:$out" "0:"
 [ -d "$nodedir/scratch" ] || { echo "FAIL the scratch directory was not created"; failures=$((failures + 1)); }
+# A node's own directory for the job's claims: made when it is missing, refused when it cannot
+# be made, and refused on a shared filesystem (a stat that says lustre for every path)
+out=$(node_check "$GOOD" "$nodedir/scratch" "" SKIFF_LOCAL_VOLUMES_DIR="$nodedir/disk/volumes"); status=$?
+expect "a node with a local volume directory it can make" "$status:$out" "0:"
+[ -d "$nodedir/disk/volumes" ] || { echo "FAIL the local volume directory was not created"; failures=$((failures + 1)); }
+if [ "$(id -u)" -ne 0 ]; then   # (root makes anything)
+    mkdir -p "$nodedir/readonly"; chmod 555 "$nodedir/readonly"
+    out=$(node_check "$GOOD" "$nodedir/scratch" "" SKIFF_LOCAL_VOLUMES_DIR="$nodedir/readonly/volumes"); status=$?
+    expect "a local volume directory that cannot be made is refused" "$status:$(grep -c 'SKIFF_LOCAL_VOLUMES_DIR.*cannot be created or written' <<< "$out")" "1:1"
+    chmod 755 "$nodedir/readonly"
+fi
+# A stat that says lustre for the disk's paths alone, and someone else for the owner of the
+# other's paths, so that each refusal is the local volume directory's own
+mkdir -p "$nodedir/fakestat"
+printf '%s\n' '#!/bin/sh' \
+    'case "$1 $2 $3 $4" in "-f -c %T "*/disk/*) echo lustre; exit 0 ;; "-c %U "*/other/*) echo someone; exit 0 ;; esac' \
+    'exec stat.real "$@"' > "$nodedir/fakestat/stat"
+chmod +x "$nodedir/fakestat/stat"
+ln -sf "$(command -v stat)" "$nodedir/fakestat/stat.real"
+out=$(node_check "$nodedir/fakestat:$GOOD" "$nodedir/scratch" "" SKIFF_LOCAL_VOLUMES_DIR="$nodedir/disk/volumes"); status=$?
+expect "a local volume directory on a shared filesystem is refused, and the scratch directory is not" \
+    "$status:$(grep -c 'SKIFF_LOCAL_VOLUMES_DIR.*shared filesystem (lustre)' <<< "$out"):$(grep -c 'SKIFF_TMP_DIR' <<< "$out")" "1:1:0"
+mkdir -p "$nodedir/other/volumes"
+out=$(node_check "$nodedir/fakestat:$GOOD" "$nodedir/scratch" "" SKIFF_LOCAL_VOLUMES_DIR="$nodedir/other/volumes"); status=$?
+expect "a local volume directory that belongs to someone else is refused" "$status:$(grep -c 'SKIFF_LOCAL_VOLUMES_DIR.*belongs to someone' <<< "$out")" "1:1"
 out=$(node_check "$nodedir/base" "$nodedir/scratch"); status=$?
 expect "a node without the host programs is refused" "$status" 1
 for tool in apptainer slirp4netns socat ip; do

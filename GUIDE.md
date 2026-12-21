@@ -203,6 +203,7 @@ sbatch --nodes=2 --export=ALL,SKIFF_POD_CIDR=10.200.0.0/16,SKIFF_SERVICE_CIDR=10
 | `SKIFF_RDMA` | `auto` | The pod network over InfiniBand RDMA: `auto` lets every node with an active InfiniBand port offer it, and two nodes that both do carry what their pods send each other over RDMA, everything else over UDP; `off` keeps the whole cluster on UDP (all nodes alike, or to compare). See [InfiniBand](#infiniband) |
 | `SKIFF_RDMA_DEVICE` | `auto` | The InfiniBand port where a node has several (`mlx5_0` or `mlx5_0:1`); `auto` takes the port of the cluster's network when that is IPoIB, else the first active InfiniBand port |
 | `SKIFF_TMP_DIR` | `/tmp/.skiff.<uid>` | The node's scratch directory (see [Directories](#directories)) |
+| `SKIFF_LOCAL_VOLUMES_DIR` | unset | For a job of one node, a directory on the node's own disk that holds its claims' data (see [Directories](#directories)) |
 
 Each bubble's log starts with the effective configuration. On nodes with several networks (a management network and a fabric, say) the address of the controller decides which one the cluster uses, and a fabric with a larger MTU carries pod traffic several times faster than the default 1500. The job's output says what was chosen (`Network: enp130s0 10.0.1.11 (56000 Mb/s, SKIFF_NETWORK=auto)`, `MTU: ... (from the interfaces)`); to see it before submitting, run the probe on the controller's node, and on the others with the controller's address:
 
@@ -221,7 +222,7 @@ On nodes with an active InfiniBand port (Mellanox/NVIDIA ConnectX-4 or later, na
 
 ## Directories
 
-Skiff uses two locations, and nothing else on the host:
+Skiff uses two locations, and nothing else on the host unless a job of one node sets `SKIFF_LOCAL_VOLUMES_DIR` (below):
 
 - **`~/.skiff`** on the shared home is fixed, not a setting. It holds the images, caches and volume data every node must find at the same place, each cluster's own folder `clusters/<job ID>/`, the record of why each job ended (`job-results/`) and, without Slurm, the running cluster's record and its supervisor's heartbeat (`launcher/`). A cluster's folder holds its kubeconfig, its CAs (`tls/`), its nodes' certificates and keys (`.certs/`) and the API sockets of its nodes' slirp4netns, and its bubbles see it as `/var/lib/skiff`. The job's start empties it and its end removes it. A job whose end did not run, because its node was lost or its supervisor was killed, leaves its folder with that cluster's credentials, for you to remove once the job is gone. The bubbles run as root, so inside the cluster it is **`/root/.skiff`**; use that spelling in a `hostPath` or PersistentVolume (`~/.skiff/data` on the host is `/root/.skiff/data` for a pod).
 - **`SKIFF_TMP_DIR`** (default `/tmp/.skiff.<uid>`, your own: the node's `/tmp` outlives jobs, and a directory made by one user would refuse the next) is the node's scratch directory: pod runtime state, and where Apptainer unpacks and converts images. It must be node-local (it holds sockets and unpacked images, so a shared filesystem is refused), writable, and have room for the images you run: set it when `/tmp` is small or a RAM disk. It is checked on every node before anything starts, it is disposable, and the bubbles see it at the same path.
@@ -229,6 +230,8 @@ Skiff uses two locations, and nothing else on the host:
 To keep the data on other storage (a project filesystem instead of a small home), make `~/.skiff` a symlink to a directory that every node sees at the same path: the whole suite was run that way. A symlink inside `~/.skiff` would dangle in the bubble, which sees only what is bound into it.
 
 A volume may use only these two locations. A `hostPath`, or a PersistentVolume bound by a claim, anywhere else is refused with a message naming the two (the bubble does not see the rest of the host, so a directory created there would be lost with it).
+
+**A job of one node on its node's own disk.** `SKIFF_LOCAL_VOLUMES_DIR` names a directory on the node's own disk, such as the local scratch disk that Slurm names in `$LOCALSCRATCH` on some sites, where a job of one node keeps its claims' data. The bubble binds it over the job's directory below `~/.skiff/volumes`, so every claim keeps the path it would have had, still within the two locations, while its data stays on the node and away from the shared filesystem, whose metadata servers every rename, create and delete would otherwise wait on. It is checked on the node like `SKIFF_TMP_DIR` (yours, writable, not on a shared filesystem), and a job of more than one node refuses it, since no other node could reach the claims. Give each job a folder of its own, named by its job ID for example, since only the job's own directory keeps one job's claims apart from another's. Skiff removes nothing there: what the claims leave when the job ends is for your job script to remove.
 
 **From an older Skiff.** A Skiff from before the clusters' own folders kept a cluster's files directly in `~/.skiff` (`kubeconfig`, `tls/`, `.certs/` and `slirp-*.sock`), and this one neither writes nor removes them. Once no cluster of the older Skiff runs, remove them, and point `KUBECONFIG` at the kubeconfig in a job's own folder instead of `~/.skiff/kubeconfig`.
 
@@ -268,8 +271,9 @@ kubectl delete pvc results         # the standard Delete reclaim policy: the dir
 What to know:
 
 - The data of a job's claims is in `~/.skiff/volumes/<job ID>-<random>/pvc-<claim UID>_<namespace>_<claim>/`. Each job has a directory of its own (the random part keeps a reused Slurm job ID from finding an old one) and a new cluster starts without the old claims, so a claim of the same name in a new job gets a new, empty directory. **Ending a job does not delete claims**: whatever you did not delete stays there for you to collect or remove (`rm -rf ~/.skiff/volumes/<job>`).
+- With `SKIFF_LOCAL_VOLUMES_DIR` set, for a job of one node (see [Directories](#directories)), the claims keep these paths in the cluster, but their data is in that directory on the node's own disk: the job's directory below `~/.skiff/volumes` on the shared home is only the mount point and stays empty, and only that node can reach the claims.
 - `storageClassName: ""` asks for no provisioning, as in Kubernetes.
-- The requested size is **not a limit**: the shared filesystem decides, and nothing reserves or checks space.
+- The requested size is **not a limit**: the filesystem that holds the claims decides, the shared one or the node's own disk, and nothing reserves or checks space.
 - To use data that already exists, give a pod a `hostPath` volume or create a PersistentVolume (`hostPath` or `local`) for a directory below `~/.skiff` (`/root/.skiff` in the cluster) or the scratch directory; those paths are the user's and are never removed by Skiff.
 - Pods placed with `nodeName` work too, because claims are bound without waiting for a pod. The provisioner and its helper run from two small images that `skiff.sh download` has put in the image cache, with those of CoreDNS and metrics-server.
 

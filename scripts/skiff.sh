@@ -172,6 +172,14 @@ SKIFF_IMAGE_CACHE="$SKIFF_STATE_DIR/.images"
 # another left. Like the state directory it is fixed.
 SKIFF_VOLUMES_DIR="$SKIFF_STATE_DIR/volumes"
 
+# A job of one node may keep its claims' data on that node's own disk instead: a node-local
+# directory (SKIFF_LOCAL_VOLUMES_DIR, unset by default) that the bubble binds over the job's
+# directory below volumes/. Every claim keeps its path below /root/.skiff/volumes in the
+# cluster, so the two locations a volume may use stay the only ones, while the data lives on
+# the node. A claim there cannot reach another node, so a job of several nodes refuses the
+# setting, and what the claims leave there when the job ends is the job's own to remove.
+: "${SKIFF_LOCAL_VOLUMES_DIR:=}"
+
 # Each cluster's own files live in a folder of its job below the state directory,
 # clusters/<job ID>: the admin kubeconfig, the CAs (tls/), the nodes' certificates and keys
 # (.certs/<node>/) and the API sockets of the nodes' slirp4netns (slirp-bubble<N>.sock). The
@@ -418,6 +426,25 @@ skiff_config_validate() {
         errors=$((errors + 1))
     fi
 
+    if [ -n "$SKIFF_LOCAL_VOLUMES_DIR" ]; then
+        if [[ "$SKIFF_LOCAL_VOLUMES_DIR" != /* ]] || [[ "$SKIFF_LOCAL_VOLUMES_DIR" =~ [[:space:]] ]]; then
+            echo "SKIFF_LOCAL_VOLUMES_DIR: \"$SKIFF_LOCAL_VOLUMES_DIR\" is not an absolute path without spaces" >&2
+            errors=$((errors + 1))
+        elif [[ "$SKIFF_LOCAL_VOLUMES_DIR" == *[:,]* ]]; then
+            echo "SKIFF_LOCAL_VOLUMES_DIR: \"$SKIFF_LOCAL_VOLUMES_DIR\" holds a colon or a comma, which would split Apptainer's bind" >&2
+            errors=$((errors + 1))
+        elif [ "$SKIFF_LOCAL_VOLUMES_DIR" = / ] || [[ "$SKIFF_LOCAL_VOLUMES_DIR" == *//* || "$SKIFF_LOCAL_VOLUMES_DIR" == */ || "$SKIFF_LOCAL_VOLUMES_DIR/" == */../* || "$SKIFF_LOCAL_VOLUMES_DIR/" == */./* ]]; then
+            echo "SKIFF_LOCAL_VOLUMES_DIR: \"$SKIFF_LOCAL_VOLUMES_DIR\" is not a plain directory path (no trailing or doubled slashes, no . or .. parts, not /)" >&2
+            errors=$((errors + 1))
+        elif [[ "$SKIFF_LOCAL_VOLUMES_DIR/" == "$SKIFF_STATE_DIR/"* || "$SKIFF_STATE_DIR/" == "$SKIFF_LOCAL_VOLUMES_DIR/"* ]]; then
+            echo "SKIFF_LOCAL_VOLUMES_DIR ($SKIFF_LOCAL_VOLUMES_DIR) and the state directory ($SKIFF_STATE_DIR) must not contain each other: one holds a node's own claims, the other is shared" >&2
+            errors=$((errors + 1))
+        elif [ "$nodes" -gt 1 ]; then
+            echo "SKIFF_LOCAL_VOLUMES_DIR is set for a job of $nodes nodes: a node's own disk holds claims that no other node can reach, so it serves a job of one node only" >&2
+            errors=$((errors + 1))
+        fi
+    fi
+
     if [ "$errors" -gt 0 ]; then
         echo "skiff-config: $errors invalid setting(s); nothing was started" >&2
         return 1
@@ -496,6 +523,7 @@ skiff_config_export() {
     export SKIFF_POD_CIDR SKIFF_SERVICE_CIDR SKIFF_CLUSTER_DOMAIN SKIFF_CLUSTER_DNS \
         SKIFF_API_SERVICE_IP SKIFF_UPLINK_MTU SKIFF_POD_MTU SKIFF_SLIRP_MTU SKIFF_TMP_DIR SKIFF_RDMA SKIFF_RDMA_DEVICE
     [ -z "${SKIFF_JOB_INSTANCE:-}" ] || export SKIFF_JOB_INSTANCE
+    [ -z "$SKIFF_LOCAL_VOLUMES_DIR" ] || export SKIFF_LOCAL_VOLUMES_DIR
 }
 
 # The programs the scripts run on the allocated nodes themselves, outside the bubble:
@@ -866,15 +894,40 @@ skiff_check_node() {
     if ! mkdir -p "$SKIFF_TMP_DIR" 2>/dev/null || [ ! -d "$SKIFF_TMP_DIR" ] || [ ! -w "$SKIFF_TMP_DIR" ]; then
         echo "$host: SKIFF_TMP_DIR ($SKIFF_TMP_DIR) cannot be created or written by $(id -un)" >&2
         errors=$((errors + 1))
-    else
-        fstype=$(stat -f -c %T "$SKIFF_TMP_DIR" 2>/dev/null || true)
-        case "$fstype" in
-            nfs|nfs4|cifs|smb*|lustre|gpfs|beegfs|ceph)
-                echo "$host: SKIFF_TMP_DIR ($SKIFF_TMP_DIR) is on a shared filesystem ($fstype); it must be node-local (it holds sockets and unpacked images)" >&2
-                errors=$((errors + 1)) ;;
-        esac
+    elif fstype=$(_skiff_shared_fs "$SKIFF_TMP_DIR"); then
+        echo "$host: SKIFF_TMP_DIR ($SKIFF_TMP_DIR) is on a shared filesystem ($fstype); it must be node-local (it holds sockets and unpacked images)" >&2
+        errors=$((errors + 1))
+    fi
+
+    # The node's own directory for the job's claims, when the job keeps them there.
+    if [ -n "$SKIFF_LOCAL_VOLUMES_DIR" ]; then
+        if [ -d "$SKIFF_LOCAL_VOLUMES_DIR" ]; then
+            owner=$(stat -c %U "$SKIFF_LOCAL_VOLUMES_DIR" 2>/dev/null || true)
+            if [ -n "$owner" ] && [ "$owner" != "$(id -un)" ]; then
+                echo "$host: SKIFF_LOCAL_VOLUMES_DIR ($SKIFF_LOCAL_VOLUMES_DIR) belongs to $owner; the job's claims need a directory of the job's own" >&2
+                errors=$((errors + 1))
+            fi
+        fi
+        if ! mkdir -p "$SKIFF_LOCAL_VOLUMES_DIR" 2>/dev/null || [ ! -d "$SKIFF_LOCAL_VOLUMES_DIR" ] || [ ! -w "$SKIFF_LOCAL_VOLUMES_DIR" ]; then
+            echo "$host: SKIFF_LOCAL_VOLUMES_DIR ($SKIFF_LOCAL_VOLUMES_DIR) cannot be created or written by $(id -un)" >&2
+            errors=$((errors + 1))
+        elif fstype=$(_skiff_shared_fs "$SKIFF_LOCAL_VOLUMES_DIR"); then
+            echo "$host: SKIFF_LOCAL_VOLUMES_DIR ($SKIFF_LOCAL_VOLUMES_DIR) is on a shared filesystem ($fstype); it must be the node's own disk" >&2
+            errors=$((errors + 1))
+        fi
     fi
     [ "$errors" -eq 0 ]
+}
+
+# _skiff_shared_fs PATH: prints the type of PATH's filesystem and succeeds when other nodes
+# share it, where what must be node-local cannot live.
+_skiff_shared_fs() {
+    local fstype
+    fstype=$(stat -f -c %T "$1" 2>/dev/null || true)
+    case "$fstype" in
+        nfs|nfs4|cifs|smb*|lustre|gpfs|beegfs|ceph) echo "$fstype"; return 0 ;;
+    esac
+    return 1
 }
 
 # skiff_node_report: what this node is, for the output of a check (facts, not problems).
@@ -1147,7 +1200,11 @@ skiff_config_print() {
     fi
     echo "  Directories:      state $SKIFF_STATE_DIR (fixed, /root/.skiff in the cluster), scratch $SKIFF_TMP_DIR (node-local)"
     [ -z "${SKIFF_CLUSTER_DIR:-}" ] || echo "  Cluster folder:   $SKIFF_CLUSTER_DIR (/var/lib/skiff in the cluster)"
-    [ -z "${SKIFF_JOB_INSTANCE:-}" ] || echo "  Volume data:      $SKIFF_VOLUMES_DIR/$SKIFF_JOB_INSTANCE (claims of this job)"
+    if [ -n "${SKIFF_JOB_INSTANCE:-}" ] && [ -n "$SKIFF_LOCAL_VOLUMES_DIR" ]; then
+        echo "  Volume data:      $SKIFF_LOCAL_VOLUMES_DIR on the node's own disk, as $SKIFF_VOLUMES_DIR/$SKIFF_JOB_INSTANCE (claims of this job)"
+    elif [ -n "${SKIFF_JOB_INSTANCE:-}" ]; then
+        echo "  Volume data:      $SKIFF_VOLUMES_DIR/$SKIFF_JOB_INSTANCE (claims of this job)"
+    fi
 }
 
 # skiff_outer_network BUBBLE_ID: the network of the link that joins a bubble to its
@@ -1395,6 +1452,15 @@ skiff_bubble() {
     local nv=()
     skiff_node_grant
     if [ -n "$SKIFF_NODE_GPUS" ]; then nv=(--nv); fi
+    # The job's claims on the node's own disk (SKIFF_LOCAL_VOLUMES_DIR): it is bound after the
+    # state directory, over the job's volume directory, which is made on the shared home as the
+    # mount point. Every claim keeps its path below /root/.skiff/volumes and its data stays on
+    # the node.
+    local local_volumes=()
+    if [ -n "$SKIFF_LOCAL_VOLUMES_DIR" ]; then
+        mkdir -p "$SKIFF_VOLUMES_DIR/$SKIFF_JOB_INSTANCE" "$SKIFF_LOCAL_VOLUMES_DIR"
+        local_volumes=(--bind "$SKIFF_LOCAL_VOLUMES_DIR:/root/.skiff/volumes/$SKIFF_JOB_INSTANCE")
+    fi
     apptainer instance run \
     	--fakeroot \
     	--ignore-fakeroot-command \
@@ -1407,6 +1473,7 @@ skiff_bubble() {
     	--dns "$DNS_ADDR" \
         --bind "$SKIFF_CLUSTER_DIR:/var/lib/skiff" \
         --bind "$SKIFF_STATE_DIR:/root/.skiff" \
+        ${local_volumes[@]+"${local_volumes[@]}"} \
         --bind "$SKIFF_STATE_DIR/.apptainer/cache:/root/.apptainer/cache" \
         --bind "$SKIFF_TMP_DIR:$SKIFF_TMP_DIR" \
         --env APPTAINER_CACHEDIR=/root/.skiff/.apptainer/cache \

@@ -10,7 +10,9 @@
 # use it and any access mode is accepted. Deleting the claim deletes the directory
 # (reclaimPolicy Delete). Nothing deletes claims when a job ends, so what a user did not
 # delete is kept anyway. The requested size is not a limit: the shared filesystem is the
-# authority and is not asked for a quota.
+# authority and is not asked for a quota. A job of one node may keep that directory on its
+# node's own disk instead (SKIFF_LOCAL_VOLUMES_DIR, which the bubble binds over it): the
+# paths, and so this configuration, stay the same, and only that node can reach the claims.
 #
 # Differences from K3s's manifest: the shared filesystem in the configuration; the volume
 # type hostPath (a local volume needs node affinity, which a shared directory has not);
