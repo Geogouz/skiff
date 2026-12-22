@@ -116,6 +116,15 @@ func Start(cfg Config) (_ *Attachment, err error) {
 	if err = sysctl(a, "net.ipv4.conf."+cfg.Uplink+".proxy_arp", "1"); err != nil {
 		return nil, err
 	}
+	// At once: by default the kernel holds such an answer back for up to 0.8 s, so that the many
+	// proxies a link may have do not all answer together, and one before 6.0 drops every answer
+	// that it holds whenever an interface of the host goes down, which each pod's does when the
+	// pod ends. slirp4netns, the only one that asks here, remembers 16 addresses, waits 1 s for
+	// an answer and asks again seconds later, and until then the pod's connections stand still.
+	// A user namespace does not see the sysctl of this setting, but may change it through netlink.
+	if err = run("ip", "ntable", "change", "name", "arp_cache", "dev", cfg.Uplink, "proxy_delay", "0"); err != nil {
+		return nil, err
+	}
 	return a, nil
 }
 

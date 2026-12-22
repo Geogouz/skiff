@@ -486,6 +486,7 @@ egress() {
     e2e_assert_nonempty "the API server's host address" "$API_HOST"
     for node in "${NODES[@]}"; do
         e2e_assert_eq "proxy ARP on the uplink of $node" "$(runtime_bubble_exec "$node" 'cat /proc/sys/net/ipv4/conf/tap0/proxy_arp')" 1
+        e2e_assert_contains "which answers at once on $node" "$(runtime_bubble_exec "$node" 'ip ntable show name arp_cache dev tap0')" "proxy_delay 0 "
     done
     for client in "${CLIENTS[@]}"; do
         e2e_assert_eq "$client on ${NODE_OF[$client]} reaches the API server's host address" \

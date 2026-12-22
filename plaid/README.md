@@ -12,7 +12,7 @@ Plaid is designed for HPC clusters and unprivileged Apptainer workloads. In a Sk
 
 | Mode | Gateway and DNS behavior |
 | --- | --- |
-| `tap` | Creates `plaid0` at the node PodCIDR `.1`, routes the cluster PodCIDR through it, and forwards non-PodCIDR pod traffic to the bubble kernel, which sends it to the uplink as it is, with the pod's own source address and no NAT: slirp4netns, the uplink's other end, opens the connections itself, and Plaid turns on proxy ARP on the uplink so that the kernel answers the ARP requests slirp4netns makes for the pods' addresses. Plaid translates Service traffic itself (see below). Pass `--uplink=tap0`, `--uplink-address=<outer slirp guest IP>`, and `--resolver=<cluster DNS Service IP>` in Skiff. |
+| `tap` | Creates `plaid0` at the node PodCIDR `.1`, routes the cluster PodCIDR through it, and forwards non-PodCIDR pod traffic to the bubble kernel, which sends it to the uplink as it is, with the pod's own source address and no NAT: slirp4netns, the uplink's other end, opens the connections itself, and Plaid turns on proxy ARP on the uplink so that the kernel answers the ARP requests slirp4netns makes for the pods' addresses, and at once (`proxy_delay` 0): the kernel's random delay of up to 0.8 s for a proxy's answers made connections stand still, because slirp4netns remembers only 16 addresses and gives up a question after a second. Plaid translates Service traffic itself (see below). Pass `--uplink=tap0`, `--uplink-address=<outer slirp guest IP>`, and `--resolver=<cluster DNS Service IP>` in Skiff. |
 | `slirp` | Standalone userspace gateway with the `.2` host alias and `.3` DNS alias. This is the default for direct Plaid use outside a Skiff bubble. |
 | `none` | No outbound gateway backend. |
 
