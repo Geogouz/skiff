@@ -53,7 +53,7 @@ func TestWaitForReadiness_Success(t *testing.T) {
 		_ = os.WriteFile(readinessFile, []byte(data), 0644)
 	}()
 
-	info, err := WaitForReadiness(ctx, readinessFile, 1*time.Second)
+	info, err := WaitForReadiness(ctx, readinessFile, make(chan struct{}), 1*time.Second)
 	if err != nil {
 		t.Fatalf("WaitForReadiness failed: %v", err)
 	}
@@ -68,9 +68,23 @@ func TestWaitForReadiness_Timeout(t *testing.T) {
 	readinessFile := filepath.Join(tmpDir, "missing.json")
 
 	ctx := context.Background()
-	_, err := WaitForReadiness(ctx, readinessFile, 50*time.Millisecond)
+	_, err := WaitForReadiness(ctx, readinessFile, make(chan struct{}), 50*time.Millisecond)
 	if err != ErrReadinessTimeout {
 		t.Fatalf("expected ErrReadinessTimeout, got: %v", err)
+	}
+}
+
+// Nobody writes the handshake once the launcher has ended, so nobody waits for it.
+func TestWaitForReadiness_EndsWithTheLauncher(t *testing.T) {
+	ended := make(chan struct{})
+	time.AfterFunc(50*time.Millisecond, func() { close(ended) })
+	begun := time.Now()
+	_, err := WaitForReadiness(context.Background(), filepath.Join(t.TempDir(), "missing.json"), ended, time.Minute)
+	if err != ErrLauncherEnded {
+		t.Fatalf("expected ErrLauncherEnded, got: %v", err)
+	}
+	if waited := time.Since(begun); waited > 10*time.Second {
+		t.Fatalf("waited %s for a launcher that had ended", waited)
 	}
 }
 
@@ -81,7 +95,7 @@ func TestWaitForReadiness_CancellationWinsOverHandshake(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := WaitForReadiness(ctx, readinessFile, time.Second); !errors.Is(err, context.Canceled) {
+	if _, err := WaitForReadiness(ctx, readinessFile, make(chan struct{}), time.Second); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled handshake succeeded: %v", err)
 	}
 }

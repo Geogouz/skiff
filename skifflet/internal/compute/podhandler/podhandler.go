@@ -43,6 +43,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// sandboxStartTimeout is the time that a pod's sandbox has to start, as long as the kubelet gives
+// a runtime (runtimeRequestTimeout). The pods that start and end on a node wait in line for the
+// kernel's one lock on network changes, so one of many may take long and still start.
+const sandboxStartTimeout = 2 * time.Minute
+
 // observePodIP reads the IPv4 address of eth0 in the network namespace of process pid, as the
 // node sees it, and returns the first that is a pod address of the node's subnet (Plaid's,
 // see waitForPodNetwork). The sandbox handshake says what the address is; this checks that
@@ -799,7 +804,7 @@ func PreparePod(pl *PodLifecycle) {
 
 	// The handshake is the only way the sandbox is known: its process, its namespace (opened
 	// and checked against the inode it reports) and its address, which the namespace must have.
-	info, err := WaitForReadiness(ctx, readinessFile, 15*time.Second)
+	info, err := WaitForReadiness(ctx, readinessFile, pauseDone, sandboxStartTimeout)
 	if err != nil || info == nil || info.PausePID <= 1 || info.NetnsPath == "" || info.NetnsInode == 0 || info.EndpointID == "" {
 		killPauseAndWait()
 		pl.Fail("SandboxReadinessError", "plaidtainer readiness handshake failed: %v", err)

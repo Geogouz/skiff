@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,6 +79,47 @@ func TestContainerSelectionWaitsForVerifiedNetwork(t *testing.T) {
 	ready[11] = false
 	ready[13] = true
 	check(13)
+}
+
+// While many pods start on a node, `ip` waits in line for the kernel's lock on network changes,
+// for longer than a second at times: the container is found all the same.
+func TestFindContainerPIDWaitsForASlowAnswer(t *testing.T) {
+	if err := exec.Command("unshare", "-Un", "true").Run(); err != nil {
+		t.Skipf("cannot create a user and network namespace here: %v", err)
+	}
+	bin := t.TempDir()
+	answer := "#!/bin/sh\nsleep 1.5\necho '2: eth0    inet 10.244.1.7/24 brd 10.244.1.255 scope global eth0'\n"
+	if err := os.WriteFile(filepath.Join(bin, "nsenter"), []byte(answer), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	launcher := exec.Command("sh", "-c", "unshare -Un sleep 60 & echo $!; wait")
+	launcher.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, err := launcher.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := launcher.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Kill(-launcher.Process.Pid, syscall.SIGKILL)
+		_ = launcher.Wait()
+	}()
+	var container int
+	if _, err := fmt.Fscan(stdout, &container); err != nil {
+		t.Fatal(err)
+	}
+	found := make(chan int, 1)
+	go func() { found <- findContainerPID(launcher.Process.Pid, "10.244.1.7/24") }()
+	select {
+	case pid := <-found:
+		if pid != container {
+			t.Fatalf("found process %d, want the container's, %d", pid, container)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the container was not found")
+	}
 }
 
 func TestTapResolverRequiresConfiguration(t *testing.T) {

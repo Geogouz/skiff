@@ -67,6 +67,10 @@ type Server struct {
 	closed        bool
 	closeOnce     sync.Once
 	ready         atomic.Bool
+
+	// exchangeTimeout is the time a client has to send its request, and again to take the
+	// answer. It does not limit what a handler does between the two (see addEndpointTimeout).
+	exchangeTimeout time.Duration
 }
 
 // MarkReady allows endpoint and route operations after daemon initialization.
@@ -81,6 +85,8 @@ func NewServer(socketPath string, epHandler EndpointHandler, rtHandler RouteHand
 		epHandler:  epHandler,
 		rtHandler:  rtHandler,
 		statusProv: statusProv,
+
+		exchangeTimeout: 15 * time.Second,
 	}
 }
 
@@ -151,7 +157,7 @@ func (s *Server) acceptLoop(ctx context.Context) {
 func (s *Server) handleConn(conn net.Conn) {
 	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(s.exchangeTimeout))
 
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {
@@ -198,6 +204,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	defer closeUnclaimed()
 	respond := func(resp *Response) {
 		closeUnclaimed()
+		_ = conn.SetWriteDeadline(time.Now().Add(s.exchangeTimeout))
 		sendResponse(unixConn, resp)
 	}
 

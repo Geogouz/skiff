@@ -14,6 +14,7 @@ import (
 
 var (
 	ErrReadinessTimeout = errors.New("timeout waiting for launcher readiness handshake")
+	ErrLauncherEnded    = errors.New("the launcher ended before its readiness handshake")
 	ErrInvalidNetns     = errors.New("invalid or duplicate network namespace")
 	ErrInvalidPodIP     = errors.New("invalid pod ip address")
 )
@@ -27,8 +28,9 @@ type SandboxInfo struct {
 	IP         string `json:"ip"`
 }
 
-// WaitForReadiness waits for the launcher to write its readiness JSON handshake to readinessFile.
-func WaitForReadiness(ctx context.Context, readinessFile string, timeout time.Duration) (*SandboxInfo, error) {
+// WaitForReadiness waits for the launcher to write its readiness JSON handshake to readinessFile,
+// no longer than timeout and than the launcher runs (launcherEnded is closed when it ends).
+func WaitForReadiness(ctx context.Context, readinessFile string, launcherEnded <-chan struct{}, timeout time.Duration) (*SandboxInfo, error) {
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
@@ -37,6 +39,8 @@ func WaitForReadiness(ctx context.Context, readinessFile string, timeout time.Du
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-launcherEnded:
+			return nil, ErrLauncherEnded
 		case <-ticker.C:
 			data, err := os.ReadFile(readinessFile)
 			if err == nil && len(data) > 0 {

@@ -10,6 +10,11 @@ import (
 	"time"
 )
 
+// addEndpointTimeout is the time that plaidd has to take a pod's TAP: as long as the kubelet
+// gives a runtime (runtimeRequestTimeout), because plaidd needs the kernel's lock on network
+// changes for it, and on a node that starts many pods together it can wait in line for that.
+const addEndpointTimeout = 2 * time.Minute
+
 // Client is a client to communicate with the plaidd API server.
 type Client struct {
 	socketPath string
@@ -26,13 +31,17 @@ func NewClient(socketPath string) *Client {
 
 // Send sends a request to plaidd, passing the file descriptors given, if any, via SCM_RIGHTS.
 func (c *Client) Send(req *Request, passFDs ...int) (*Response, error) {
-	conn, err := net.DialTimeout("unix", c.socketPath, c.timeout)
+	return c.sendWithin(c.timeout, req, passFDs...)
+}
+
+func (c *Client) sendWithin(timeout time.Duration, req *Request, passFDs ...int) (*Response, error) {
+	conn, err := net.DialTimeout("unix", c.socketPath, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to plaidd API at %s: %w", c.socketPath, err)
 	}
 	defer conn.Close()
 
-	deadline := time.Now().Add(c.timeout)
+	deadline := time.Now().Add(timeout)
 	_ = conn.SetDeadline(deadline)
 
 	unixConn, ok := conn.(*net.UnixConn)
@@ -101,7 +110,7 @@ func (c *Client) Send(req *Request, passFDs ...int) (*Response, error) {
 // one for each queue, the first of which an older plaidd keeps and closes the rest.
 func (c *Client) AddEndpoint(req *Request, tapFDs ...int) error {
 	req.Action = ActionAddEndpoint
-	resp, err := c.Send(req, tapFDs...)
+	resp, err := c.sendWithin(addEndpointTimeout, req, tapFDs...)
 	if err != nil {
 		return err
 	}

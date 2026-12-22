@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -316,14 +315,17 @@ func execPassthroughCommand(bin string, args []string) int {
 	return 0
 }
 
-// findContainerPID locates the live payload process beneath an Apptainer launcher.
+// findContainerPID locates the live payload process beneath an Apptainer launcher, once its
+// network has targetIP. It looks for as long as this process runs: how long a start may take is
+// for the one who waits for the handshake to say. Nor is there a limit on the `ip` that it asks:
+// `ip` waits in line for the kernel's lock on network changes, as everything that starts or
+// ends on the node does, and whoever stops it and asks again begins at the end of that line.
 func findContainerPID(parentPID int, targetIP string) int {
 	cleanTargetIP := ""
 	if targetIP != "" {
 		cleanTargetIP = strings.Split(targetIP, "/")[0]
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
 	for {
 		entries, err := os.ReadDir("/proc")
 		if err == nil {
@@ -385,9 +387,7 @@ func findContainerPID(parentPID int, targetIP string) int {
 				if cleanTargetIP == "" || selfNetns == "" || ns == "" || ns == selfNetns || ns == hostNetns {
 					return false
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-				defer cancel()
-				out, err := exec.CommandContext(ctx, "nsenter", "-t", strconv.Itoa(pid), "-n", "ip", "-o", "-4", "addr", "show", "dev", "eth0").Output()
+				out, err := exec.Command("nsenter", "-t", strconv.Itoa(pid), "-n", "ip", "-o", "-4", "addr", "show", "dev", "eth0").Output()
 				return err == nil && strings.Contains(string(out), " "+cleanTargetIP+"/")
 			}
 			if pid := selectReadyContainerPID(pids, commOf, isDescendant, isReady); pid > 1 {
@@ -395,13 +395,8 @@ func findContainerPID(parentPID int, targetIP string) int {
 			}
 		}
 
-		if time.Now().After(deadline) {
-			break
-		}
 		time.Sleep(100 * time.Millisecond)
 	}
-
-	return 0
 }
 
 // runCommandWithCleanup runs a command with bounded signal trapping and cleanup callback.
@@ -433,9 +428,6 @@ func runCommandWithCleanupAndReadiness(bin string, args []string, cleanup func()
 	if readinessFile != "" {
 		go func() {
 			cpid := findContainerPID(cmd.Process.Pid, ipStr)
-			if cpid <= 1 {
-				return
-			}
 			atomic.StoreInt32(&discoveredPID, int32(cpid))
 			cleanIP := strings.Split(ipStr, "/")[0]
 			cleanGW := strings.Split(gwStr, "/")[0]

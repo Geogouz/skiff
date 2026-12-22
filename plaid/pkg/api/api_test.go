@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type mockHandlers struct {
@@ -363,6 +364,43 @@ func TestAddEndpointClosesDescriptorsBeyondTheMaximum(t *testing.T) {
 		case i >= MaxEndpointFDs && err == nil:
 			t.Errorf("pipe %d is beyond the maximum but its read end is still open", i)
 		}
+	}
+}
+
+// slowHandlers needs a while to take a pod's TAP, as plaidd does while the kernel's lock on
+// network changes is taken.
+type slowHandlers struct{ mockHandlers }
+
+func (h *slowHandlers) HandleAddEndpoint(req *Request, tapFDs []int) error {
+	time.Sleep(500 * time.Millisecond)
+	for _, fd := range tapFDs {
+		_ = syscall.Close(fd)
+	}
+	return nil
+}
+
+// A pod's TAP may take longer than a client has for sending a request and taking its answer.
+func TestAddEndpointMayTakeItsTime(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "slow.sock")
+	h := &slowHandlers{}
+	srv := NewServer(sockPath, h, h, h)
+	srv.exchangeTimeout = 100 * time.Millisecond
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Failed to start server: %v", err)
+	}
+	defer srv.Close()
+	srv.MarkReady()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+	client := NewClient(sockPath)
+	client.timeout = 100 * time.Millisecond
+	if err := client.AddEndpoint(&Request{PodID: "slow"}, int(r.Fd())); err != nil {
+		t.Fatalf("AddEndpoint: %v", err)
 	}
 }
 
