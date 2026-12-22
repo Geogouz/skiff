@@ -217,45 +217,47 @@ func (b *Bridge) SetFilterHandler(h FilterHandler) {
 	b.filterHandler = h
 }
 
-// AddEndpoint registers a new pod or virtual endpoint with the bridge.
+// AddEndpoint registers a new pod or virtual endpoint with the bridge, in place of one with
+// the same ID, which it closes.
 func (b *Bridge) AddEndpoint(ep Endpoint) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	id := ep.ID()
-	if old, exists := b.endpoints[id]; exists {
-		_ = old.Close()
-		delete(b.endpoints, id)
-		if old.IP() != nil {
-			delete(b.ipToEp, old.IP().String())
-		}
-		if old.MAC() != nil {
-			b.fdb.Delete(old.MAC())
-		}
-		b.fdb.DeleteByEndpoint(id)
-	}
-
-	b.endpoints[id] = ep
+	old := b.forgetLocked(ep.ID())
+	b.endpoints[ep.ID()] = ep
 	if ep.IP() != nil {
 		b.ipToEp[ep.IP().String()] = ep
 	}
 	if ep.MAC() != nil {
 		b.fdb.SetStatic(ep.MAC(), ep)
 	}
+	b.mu.Unlock()
 
+	if old != nil {
+		_ = old.Close()
+	}
 	return nil
 }
 
-// RemoveEndpoint unregisters an endpoint and cleans up its FDB entries.
+// RemoveEndpoint unregisters an endpoint, cleans up its FDB entries and closes it.
 func (b *Bridge) RemoveEndpoint(id string) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	ep := b.forgetLocked(id)
+	b.mu.Unlock()
 
-	ep, exists := b.endpoints[id]
-	if !exists {
+	if ep == nil {
 		return ErrEndpointNotFound
 	}
+	return ep.Close()
+}
 
+// forgetLocked takes an endpoint out of the bridge's tables and returns it, nil if there is
+// none with that ID. The caller holds b.mu and closes the endpoint after letting go of it:
+// closing a TAP waits for the kernel's network lock, which can take seconds on a busy node,
+// and every frame of every other pod needs b.mu.
+func (b *Bridge) forgetLocked(id string) Endpoint {
+	ep, exists := b.endpoints[id]
+	if !exists {
+		return nil
+	}
 	delete(b.endpoints, id)
 	if ep.IP() != nil {
 		delete(b.ipToEp, ep.IP().String())
@@ -264,8 +266,7 @@ func (b *Bridge) RemoveEndpoint(id string) error {
 		b.fdb.Delete(ep.MAC())
 	}
 	b.fdb.DeleteByEndpoint(id)
-
-	return ep.Close()
+	return ep
 }
 
 // GetEndpoint returns an endpoint by its ID.

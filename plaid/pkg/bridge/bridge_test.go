@@ -495,6 +495,82 @@ func TestBridgeFloodNonBlockingLock(t *testing.T) {
 	}
 }
 
+// slowCloseEndpoint's Close takes until it is let go, as the close of a TAP does while the
+// kernel's network lock is taken.
+type slowCloseEndpoint struct {
+	mockEndpoint
+	closing chan struct{}
+	letGo   chan struct{}
+}
+
+func (s *slowCloseEndpoint) Close() error {
+	close(s.closing)
+	<-s.letGo
+	return s.mockEndpoint.Close()
+}
+
+// The kernel can take seconds to close the TAP of a pod that ends. The other pods' frames
+// pass meanwhile: one that has just started asks for the gateway's address, and its first
+// connection fails ("no route to host") if the answer takes more than three seconds.
+func TestBridgeForwardsWhileAnEndpointCloses(t *testing.T) {
+	const id = "leaving-pod"
+	for name, leave := range map[string]func(*Bridge) error{
+		"removed": func(b *Bridge) error { return b.RemoveEndpoint(id) },
+		"replaced": func(b *Bridge) error {
+			return b.AddEndpoint(newMockEndpoint(id, "tap-new", "10.244.1.98", "02:00:00:00:00:98"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, pod1, _ := setupTestBridge()
+			leaving := &slowCloseEndpoint{
+				mockEndpoint: *newMockEndpoint(id, "tap-leaving", "10.244.1.99", "02:00:00:00:00:99"),
+				closing:      make(chan struct{}),
+				letGo:        make(chan struct{}),
+			}
+			if err := b.AddEndpoint(leaving); err != nil {
+				t.Fatal(err)
+			}
+			left := make(chan error, 1)
+			go func() { left <- leave(b) }()
+			<-leaving.closing
+
+			request := &packet.ARPPacket{
+				Operation: packet.ARPOperationRequest,
+				SenderMAC: pod1.MAC(), SenderIP: pod1.IP(),
+				TargetMAC: make(net.HardwareAddr, 6), TargetIP: b.gatewayIP,
+			}
+			payload, err := request.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			broadcast := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+			processed := make(chan error, 1)
+			go func() {
+				processed <- b.ProcessFrame(pod1, referenceFrame(broadcast, pod1.MAC(), packet.EtherTypeARP, payload))
+			}()
+			select {
+			case err := <-processed:
+				if err != nil || pod1.ReceivedCount() != 1 {
+					t.Errorf("pod1 got %d answers for the gateway's address, error %v", pod1.ReceivedCount(), err)
+				}
+			case <-time.After(time.Second):
+				t.Error("no answer for the gateway's address while another pod's endpoint closes")
+			}
+
+			close(leaving.letGo)
+			if err := <-left; err != nil {
+				t.Errorf("the endpoint left with %v", err)
+			}
+			if !leaving.closed {
+				t.Error("the endpoint that left was not closed")
+			}
+			if _, found := b.GetEndpointByIP(leaving.IP()); found {
+				t.Error("the bridge still knows the address of the endpoint that left")
+			}
+		})
+	}
+}
+
 // referenceFrame lays a frame out byte by byte, independently of Marshal.
 func referenceFrame(dst, src net.HardwareAddr, etherType uint16, payload []byte) []byte {
 	out := append([]byte(nil), dst...)
