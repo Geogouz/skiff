@@ -89,7 +89,7 @@ func newQueueServer(t *testing.T) (string, *queueHandler) {
 	return sock, h
 }
 
-// The plugin makes the TAP with the number of queues that its config asks for (four if it
+// The plugin makes the TAP with the number of queues that its config asks for (one if it
 // says nothing, at most tap.MaxQueues) and passes a descriptor for each. It runs in a user
 // and network namespace of its own, in which it makes the TAPs, as it would in a pod's.
 func TestCNIPluginPassesTheQueuesOfTheTAP(t *testing.T) {
@@ -104,6 +104,7 @@ func TestCNIPluginPassesTheQueuesOfTheTAP(t *testing.T) {
 	}{
 		{``, defaultTapQueues},
 		{`"tapQueues": 1,`, 1},
+		{`"tapQueues": 8,`, 8},
 		{`"tapQueues": 2,`, 2},
 		{`"tapQueues": 99,`, tap.MaxQueues},
 	} {

@@ -43,6 +43,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// TapQueuesAnnotation on a pod is the number of queues of its TAP (see Queues of a pod's TAP in
+// Plaid's README), for a pod that serves many others at once. Without it the TAP has one.
+const TapQueuesAnnotation = "skiff/tap-queues"
+
 // sandboxStartTimeout is the time that a pod's sandbox has to start, as long as the kubelet gives
 // a runtime (runtimeRequestTimeout). The pods that start and end on a node wait in line for the
 // kernel's one lock on network changes, so one of many may take long and still start.
@@ -755,6 +759,10 @@ func PreparePod(pl *PodLifecycle) {
 	pauseCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	pauseCmd.Dir = "/" // the launcher's own directory is not the container's (see NoMounts)
 	pauseCmd.Env = append(h.launchEnv(h.podDirectory.TmpDir()), "PLAIDTAINER_READINESS_FILE="+readinessFile)
+	if queues, ok := pod.Annotations[TapQueuesAnnotation]; ok {
+		// For plaid in the container, which --cleanenv lets see only variables of this prefix
+		pauseCmd.Env = append(pauseCmd.Env, "APPTAINERENV_PLAID_TAP_QUEUES="+queues)
+	}
 
 	if err := pauseCmd.Start(); err != nil {
 		pl.Fail("PauseStartError", "failed to start pause container: %v", err)

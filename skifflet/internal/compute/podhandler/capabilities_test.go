@@ -172,6 +172,12 @@ func always() *corev1.ContainerRestartPolicy {
 	return &p
 }
 
+func podWithQueues(queues string) *corev1.Pod {
+	pod := podWith(func(*corev1.PodSpec) {})
+	pod.Annotations = map[string]string{TapQueuesAnnotation: queues}
+	return pod
+}
+
 func TestValidatePodCapabilities_RemainingUnsupportedForms(t *testing.T) {
 	deadline := int64(60)
 	for _, tc := range []struct {
@@ -183,6 +189,9 @@ func TestValidatePodCapabilities_RemainingUnsupportedForms(t *testing.T) {
 			s.InitContainers = []corev1.Container{{Name: "sidecar", RestartPolicy: always()}}
 		}), "Spec.InitContainers[0].RestartPolicy"},
 		{"ordinary init container", podWith(func(s *corev1.PodSpec) { s.InitContainers = []corev1.Container{{Name: "setup"}} }), ""},
+		{"queues of the TAP", podWithQueues("8"), ""},
+		{"no queues of the TAP", podWithQueues("0"), `Metadata.Annotations[skiff/tap-queues] ("0" is not a number of queues)`},
+		{"queues that are not a number", podWithQueues("many"), `Metadata.Annotations[skiff/tap-queues] ("many" is not a number of queues)`},
 		{"pod deadline", podWith(func(s *corev1.PodSpec) { s.ActiveDeadlineSeconds = &deadline }), "Spec.ActiveDeadlineSeconds"},
 		{"block device", podWith(func(s *corev1.PodSpec) {
 			s.Containers[0].VolumeDevices = []corev1.VolumeDevice{{Name: "raw", DevicePath: "/dev/xvda"}}

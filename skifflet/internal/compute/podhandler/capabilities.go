@@ -3,6 +3,7 @@ package podhandler
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -43,6 +44,12 @@ func ValidatePodCapabilities(pod *corev1.Pod) error {
 	}
 	if pod.Spec.HostnameOverride != nil {
 		unsupported = append(unsupported, "Spec.HostnameOverride (not implemented)")
+	}
+
+	if queues, ok := pod.Annotations[TapQueuesAnnotation]; ok {
+		if n, err := strconv.Atoi(queues); err != nil || n < 1 {
+			unsupported = append(unsupported, fmt.Sprintf("Metadata.Annotations[%s] (%q is not a number of queues)", TapQueuesAnnotation, queues))
+		}
 	}
 
 	if pod.Spec.HostNetwork {

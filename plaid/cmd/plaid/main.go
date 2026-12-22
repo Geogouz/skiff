@@ -35,11 +35,11 @@ type CNIConfig struct {
 }
 
 // defaultTapQueues is the number of queues a pod's TAP gets if the network config (or, for
-// init and exec, the flag and the environment) does not say: the streams of a pod can then
-// run on several cores of plaidd's. A flow's queue is chosen by a hash, so with as many
-// queues as streams some streams share one, and with more queues than streams they rarely
-// do. A queue no flow uses costs a sleeping goroutine and a descriptor.
-const defaultTapQueues = 8
+// init and exec, the flag and the environment) does not say. With more of them the streams
+// of a pod run on several cores of plaidd's, but every queue makes the pods of the node start
+// and end more slowly: the kernel closes the queues of a TAP one by one, and holds its one
+// lock on network changes, which each pod needs many times, until all CPUs have moved on.
+const defaultTapQueues = 1
 
 // tapQueueCount is the number of queues to make of a TAP for the setting n: 0 is the
 // default, 1 a TAP with a single queue, and more than tap.MaxQueues is that many.
@@ -702,7 +702,7 @@ func runInit(args []string, verbose bool) {
 	fs.StringVar(&ifName, "ifname", os.Getenv("PLAID_IFNAME"), "Interface name to create (default: eth0)")
 	fs.IntVar(&mtu, "mtu", netcfg.EffectiveMTU(0), "MTU for the interface")
 	fs.StringVar(&containerID, "container-id", os.Getenv("PLAID_CONTAINER_ID"), "Container identifier")
-	fs.IntVar(&queues, "queues", queues, "Queues of the TAP (default: $PLAID_TAP_QUEUES, else 8; at most 16; 1 is a TAP with a single queue)")
+	fs.IntVar(&queues, "queues", queues, "Queues of the TAP (default: $PLAID_TAP_QUEUES, else 1, a TAP with a single queue; at most 16)")
 
 	_ = fs.Parse(args)
 
@@ -875,7 +875,7 @@ Environment Variables (for init & exec):
   PLAID_SOCKET_PATH       Path to plaidd UNIX socket (default: /run/plaid/plaidd.sock)
   PLAID_IFNAME            Interface name (default: eth0)
   PLAID_MTU               Interface MTU (default: 1450)
-  PLAID_TAP_QUEUES        Queues of the TAP (default: 8, at most 16; 1 is a single-queue TAP; same as --queues)
+  PLAID_TAP_QUEUES        Queues of the TAP (default: 1, a single-queue TAP; at most 16; same as --queues)
   PLAID_CONTAINER_ID      Container identifier (default: hostname)
 
 When called by container runtimes via CNI, the standard CNI environment variables
